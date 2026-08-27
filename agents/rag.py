@@ -1,16 +1,74 @@
 """
 RAG (Retrieval-Augmented Generation) 知识库检索模块
-使用 ChromaDB 向量存储 + DashScope Embedding 实现语义搜索
+使用 ChromaDB 向量存储 + 本地确定性嵌入实现语义搜索
 索引 knowledge.md 和 memory.md，提供 search_knowledge 工具
 """
+import hashlib
+import math
 import os
 import re
 import chromadb
-from chromadb.utils import embedding_functions
-from config import load_api_config
+from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
 _PERSIST_DIR = os.path.join(_PROJECT_ROOT, "storage", "chromadb")
+_COLLECTION_NAME = "field_audit_knowledge_local_v1"
+
+
+class LocalHashEmbeddingFunction(EmbeddingFunction[Documents]):
+    """把中英文字符 n-gram 映射为本地归一化向量，避免依赖外部嵌入接口。"""
+
+    def __init__(self, dimensions: int = 384):
+        self.dimensions = dimensions
+
+    def __call__(self, input: Documents) -> Embeddings:
+        return [self._embed(text) for text in input]
+
+    def embed_documents(self, input: Documents) -> Embeddings:
+        """兼容 ChromaDB 的文档嵌入接口。"""
+        return self(input)
+
+    def embed_query(self, input: Documents) -> Embeddings:
+        """兼容 ChromaDB 的查询嵌入接口。"""
+        return self(input)
+
+    @staticmethod
+    def name() -> str:
+        """返回 ChromaDB 持久化配置使用的稳定名称。"""
+        return "field-audit-local-hash-v1"
+
+    def get_config(self) -> dict:
+        """返回可复现的嵌入参数。"""
+        return {"dimensions": self.dimensions}
+
+    @staticmethod
+    def build_from_config(config: dict) -> "LocalHashEmbeddingFunction":
+        """从 ChromaDB 配置恢复本地嵌入函数。"""
+        return LocalHashEmbeddingFunction(dimensions=int(config.get("dimensions", 384)))
+
+    def _embed(self, text: str) -> list[float]:
+        normalized = re.sub(r"\s+", "", text.lower())
+        vector = [0.0] * self.dimensions
+        if not normalized:
+            return vector
+
+        tokens = []
+        for size in (1, 2, 3):
+            tokens.extend(
+                normalized[index:index + size]
+                for index in range(max(0, len(normalized) - size + 1))
+            )
+
+        for token in tokens:
+            digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+            bucket = int.from_bytes(digest[:4], "big") % self.dimensions
+            sign = 1.0 if digest[4] & 1 else -1.0
+            vector[bucket] += sign
+
+        norm = math.sqrt(sum(value * value for value in vector))
+        if norm == 0:
+            return vector
+        return [value / norm for value in vector]
 
 # 全局 RAG 实例
 _rag_instance = None
@@ -20,21 +78,12 @@ class KnowledgeRAG:
     """知识库 RAG 检索器"""
 
     def __init__(self):
-        api_config = load_api_config(model_type='openai')
-        self.api_key = api_config['api_key']
-        self.api_base = api_config['base_url']
-
-        # 使用 DashScope 兼容的 Embedding
-        self.ef = embedding_functions.OpenAIEmbeddingFunction(
-            api_key=self.api_key,
-            api_base=self.api_base,
-            model_name="text-embedding-v2"
-        )
+        self.ef = LocalHashEmbeddingFunction()
 
         os.makedirs(_PERSIST_DIR, exist_ok=True)
         self.client = chromadb.PersistentClient(path=_PERSIST_DIR)
         self.collection = self.client.get_or_create_collection(
-            name="field_audit_knowledge",
+            name=_COLLECTION_NAME,
             embedding_function=self.ef,
             metadata={"description": "企业外勤核验 knowledge base + memory"}
         )
@@ -46,17 +95,29 @@ class KnowledgeRAG:
         if force:
             # 清空重建
             try:
-                self.client.delete_collection("field_audit_knowledge")
+                self.client.delete_collection(_COLLECTION_NAME)
             except Exception:
                 pass
             self.collection = self.client.get_or_create_collection(
-                name="field_audit_knowledge",
+                name=_COLLECTION_NAME,
                 embedding_function=self.ef,
             )
 
-        stats = {}
-        stats['knowledge'] = self._index_file(os.path.join("data", "knowledge.md"), "knowledge")
-        stats['memory'] = self._index_file(os.path.join("data", "memory.md"), "memory")
+        self._index_file(os.path.join("data", "knowledge.md"), "knowledge")
+        self._index_file(os.path.join("data", "memory.md"), "memory")
+        return self._source_counts()
+
+    def _source_counts(self) -> dict:
+        """返回当前索引中各来源的实际条目数。"""
+        stats = {"knowledge": 0, "memory": 0}
+        try:
+            items = self.collection.get(include=["metadatas"])
+            for metadata in items.get("metadatas") or []:
+                source_type = (metadata or {}).get("type")
+                if source_type in stats:
+                    stats[source_type] += 1
+        except Exception:
+            pass
         return stats
 
     def _index_file(self, filename: str, source_type: str) -> int:
@@ -171,11 +232,11 @@ class KnowledgeRAG:
         metadatas = results['metadatas'][0] if results['metadatas'] else [{}] * len(documents)
         distances = results['distances'][0] if results['distances'] else [0] * len(documents)
 
-        # 过滤低相关度结果（余弦距离 0=相同 1=正交 2=相反）
+        # 本地归一化向量使用 L2 距离，按倒数映射为便于展示的相对相关度。
         filtered = []
         for doc, meta, dist in zip(documents, metadatas, distances):
-            relevance = max(0, 1 - dist)  # 余弦距离 → 相似度
-            if dist < 1.3:  # 余弦距离 < 1.3 认为有一定相关性
+            relevance = 1 / (1 + max(0, dist))
+            if dist < 3.0:
                 filtered.append((doc, meta, relevance))
 
         if not filtered:

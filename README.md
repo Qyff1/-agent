@@ -18,17 +18,20 @@
 - **🔍 多工具调度**: 集成网页搜索、高德地图（地理编码 + 路线规划）、文件读写等 12 个工具
 - **📋 外勤行程核验**: 四阶段审计流水线（文档解析 → 地理校验 → 异常检测 → 报告生成）
 - **🔗 MCP 协议**: 通过 Model Context Protocol 连接高德地图 MCP 服务
-- **📚 RAG 知识库**: 基于 ChromaDB 的向量检索引擎，支持语义搜索
+- **📚 RAG 知识库**: 基于 ChromaDB 与本地哈希向量的离线检索，不消耗外部 embedding 额度
 - **⚡ Skills 技能系统**: 可扩展的 Markdown 技能定义，按需触发
 - **💬 流式对话**: SSE (Server-Sent Events) 实时推送 Agent 思考与工具调用过程
+- **实时流程画布**: 真实展示路由、LangGraph 并行分支、反思修复与交付节点，包含当前步骤和实际耗时
 
 ### 外勤核验特色
+- **上下文语义路由**: 结合最近对话判断完整审查、结果解释、文档问答、普通咨询或先澄清；疑问句不会被当作执行授权
+- **审查结果智能解读**: 围绕已有报告解释风险原因、证据和处置建议，不重复执行解析、地图与报告生成
 - **自动化解析**: 支持 Word/Excel/CSV/Text 多种格式的外勤报告
-- **地理编码**: 高德地图地址标准化与坐标转换
+- **地理编码**: 本地 LRU → 高德 REST → 高德 MCP 的可追溯降级链
 - **里程校验**: 申报里程与真实路线自动比对
-- **异常检测**: 时间冲突、里程偏差、地址异常等多维度检测
+- **异常检测**: 历史、确定性规则、LLM 批量复核三路并行并去重融合
 - **历史分析**: 基于员工历史出行模式的智能判断
-- **专业报告**: 结构化审计报告生成
+- **专业报告**: 确定性报告生成，并通过反思节点复核/修复后落盘
 
 ---
 
@@ -37,11 +40,11 @@
 | 分类 | 技术 | 说明 |
 |------|------|------|
 | Web 框架 | Flask + Flask-CORS | 轻量级后端服务 |
-| LLM | DashScope (Qwen) | 阿里云大模型，兼容 OpenAI API |
+| LLM | MiniMax | 复用 `ai-logistics-agent-demo` 的 OpenAI 兼容配置 |
 | Agent 框架 | LangChain + LangGraph | 智能体编排与状态管理 |
-| 向量数据库 | ChromaDB | RAG 语义检索引擎 |
+| 向量数据库 | ChromaDB + 本地哈希向量 | 离线 RAG 检索，不调用第三方 embedding API |
 | MCP 协议 | langchain-mcp-adapters | 高德地图服务集成 |
-| 文档解析 | python-docx + openpyxl | Word/Excel 文档处理 |
+| 文档解析 | python-docx + openpyxl + PyMuPDF + RapidOCR | Word、Excel、PDF、图片、PPT 与文本报告处理 |
 | 前端 | 原生 HTML/CSS/JS | 简洁的流式交互界面 |
 
 ---
@@ -58,11 +61,11 @@
 ```bash
 # 1. 克隆项目
 git clone <your-repo-url>
-cd 企业外勤核查agent
+cd Enterprise-Field-Inspection-Agent
 
 # 2. 配置环境变量
 cp .env.example .env
-# 编辑 .env 填入你的 API 密钥（见下方配置说明）
+# 默认从 D:\ai-logistics-agent-demo\.env 读取 MiniMax 配置
 
 # 3. 初始化对话记忆（可选，使用示例数据）
 cp data/memory.example.md data/memory.md
@@ -78,34 +81,36 @@ python app.py
 
 ---
 
-## 🔑 API 密钥配置
+## 🔑 模型与 API 配置
 
 编辑 `.env` 文件，填入以下密钥：
 
-| 密钥 | 必填 | 说明 | 获取地址 |
+| 配置 | 必填 | 说明 | 获取地址 |
 |------|------|------|----------|
-| `API_KEY` | ✅ 是 | DashScope API Key | [DashScope 控制台](https://dashscope.console.aliyun.com/) |
+| `MODEL_ENV_FILE` | ✅ 是 | MiniMax 共享配置文件路径 | 本地配置 |
+| `MINIMAX_API_KEY` | 条件必填 | 共享文件未提供时直接配置 | [MiniMax 开放平台](https://platform.minimaxi.com/) |
 | `AMAP_API_KEY` | ✅ 是 | 高德地图 API | [高德开放平台](https://lbs.amap.com/) |
 | `BOCHA_API_KEY` | ❌ 否 | Bocha 网页搜索 API | [Bocha API](https://api.bochaai.com/) |
 
 > **说明**：
-> - `API_KEY`：所有功能必需
+> - MiniMax 配置：对话与智能核验必需，默认复用 `D:\ai-logistics-agent-demo\.env`
 > - `AMAP_API_KEY`：外勤核验核心功能必需（地理编码、路线规划、里程校验）
 > - `BOCHA_API_KEY`：仅用于网络搜索，本地知识库优先
+> - RAG embedding 完全在本地计算，无需配置任何 embedding API Key
 
 ### 配置示例
 ```env
-# DashScope (阿里云) API - 必填
-API_KEY=sk-your-dashscope-api-key-here
-BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-MODEL_NAME=qwen3.6-plus
-MAX_TOKENS=1000
-TEMPERATURE=0.7
+# MiniMax 共享配置 - 必填
+MODEL_ENV_FILE=D:\ai-logistics-agent-demo\.env
+MODEL_PROVIDER=minimax
+MAX_TOKENS=2048
+TIMEOUT=120
+TEMPERATURE=0
 
 # Bocha Web Search API - 可选
 BOCHA_API_KEY=sk-your-bocha-api-key-here
 
-# 高德地图 API - 可选
+# 高德地图 API - 外勤核验必填
 AMAP_API_KEY=your-amap-api-key-here
 ```
 
@@ -113,7 +118,7 @@ AMAP_API_KEY=your-amap-api-key-here
 
 ## 📋 外勤核验流程
 
-### 四阶段审计流水线
+### 四阶段审计流水线与反思闭环
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -144,6 +149,13 @@ AMAP_API_KEY=your-amap-api-key-here
 │     - 结构化审计报告                                      │
 │     - 风险等级评定                                        │
 │     - 详细异常说明与建议                                  │
+└────────────────────┬────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│  5. 反思复核                                             │
+│     - 记录覆盖与证据边界检查                              │
+│     - 失败时确定性重建报告并再次复核                      │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -184,6 +196,7 @@ AMAP_API_KEY=your-amap-api-key-here
 | `/api/mcp_services` | GET | MCP 服务列表 |
 | `/api/skills` | GET | 技能列表 |
 | `/api/model_info` | GET | 模型配置 |
+| `/api/workflow_graph` | GET | 获取真实流程画布的节点与执行边 |
 | `/api/knowledge` | GET | 知识库条目 |
 | `/api/knowledge/reindex` | POST | 重建索引 |
 
@@ -192,6 +205,7 @@ AMAP_API_KEY=your-amap-api-key-here
 | 接口 | 方法 | 说明 |
 |------|------|------|
 | `/api/upload_file` | POST | 文件上传 (≤50MB) |
+| `/api/reports/<filename>` | GET | 下载已生成的 Markdown 审计报告 |
 | `/api/save_conversation` | POST | 保存对话 |
 
 ---
@@ -208,6 +222,19 @@ AMAP_API_KEY=your-amap-api-key-here
 ├── agents/                 # Agent 核心模块
 │   ├── model.py            # LLM 初始化
 │   ├── chat.py             # 多会话管理器
+│   ├── router.py           # 上下文语义路由与安全降级
+│   ├── audit_qa.py         # 已有审查结果的解释与追问
+│   ├── context_response_service.py # 解释、文档问答和澄清事件服务
+│   ├── document_qa.py      # 非审查类文档总结、翻译与问答
+│   ├── llm_client.py       # 不依赖工具初始化的基础模型客户端
+│   ├── audit_workflow.py   # LangGraph 显式状态审计 DAG
+│   ├── audit_service.py    # 同步结果与 SSE 事件适配
+│   ├── workflow_view.py    # 流程画布的真实节点和执行边元数据
+│   ├── geo.py              # 地理缓存、REST/MCP 降级与限流
+│   ├── anomaly.py          # 三路异常检测与融合
+│   ├── report.py           # 确定性报告与反思复核
+│   ├── history.py          # 结构化历史模式统计
+│   ├── evidence.py         # 结论持久化证据门禁
 │   ├── tools.py            # 工具定义（12+ 工具）
 │   ├── prompt.py           # 系统提示词
 │   ├── rag.py              # RAG 知识库（ChromaDB）
@@ -288,7 +315,7 @@ gunicorn --workers=4 --bind=0.0.0.0:5000 app:app
 - **模块缺失**: Python 版本低于 3.10 会导致部分模块不可用
 
 ### API 问题
-- **API 限流错误**: DashScope 免费版 QPS 较低，等待几秒后重试或升级配额
+- **模型调用失败**: 检查 `MODEL_ENV_FILE` 指向的 MiniMax 配置及其额度
 - **地理编码失败**: 检查 AMAP_API_KEY 是否正确配置
 
 ### 功能问题
@@ -312,7 +339,7 @@ MIT
 
 ## 🙏 致谢
 
-- [DashScope (阿里云)](https://dashscope.aliyun.com/) - 大模型服务
+- [MiniMax 开放平台](https://platform.minimaxi.com/) - 大模型服务
 - [高德开放平台](https://lbs.amap.com/) - 地图服务
 - [LangChain](https://www.langchain.com/) - Agent 框架
 - [ChromaDB](https://www.trychroma.com/) - 向量数据库

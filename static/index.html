@@ -3,22 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>企业外勤核验智能Agent</title>
+    <title>企业外勤审查工作台</title>
     <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
 
     <!-- ====== 左侧边栏 ====== -->
     <aside class="sidebar">
-        <div class="sidebar-header">外勤核验 Agent 控制面板</div>
+        <div class="sidebar-header">企业外勤审查工作台</div>
 
         <!-- 选项卡按钮 -->
         <div class="sidebar-tabs">
-            <button class="sidebar-tab active" data-panel="tools-panel">工具</button>
-            <button class="sidebar-tab" data-panel="mcp-panel">MCP 服务</button>
-            <button class="sidebar-tab" data-panel="skills-panel">Skills</button>
-            <button class="sidebar-tab" data-panel="knowledge-panel">知识库</button>
-            <button class="sidebar-tab" data-panel="model-panel">模型</button>
+            <button class="sidebar-tab active" data-panel="tools-panel">审查能力</button>
+            <button class="sidebar-tab" data-panel="mcp-panel">数据服务</button>
+            <button class="sidebar-tab" data-panel="skills-panel">审查流程</button>
+            <button class="sidebar-tab" data-panel="knowledge-panel">制度依据</button>
+            <button class="sidebar-tab" data-panel="model-panel">运行状态</button>
         </div>
 
         <!-- 面板内容区 -->
@@ -49,22 +49,55 @@
     <!-- ====== 右侧主聊天区 ====== -->
     <main class="main-area">
         <div class="chat-header">
-            <div class="title">企业外勤核验 <span>智能Agent</span></div>
+            <div class="title">企业外勤 <span>审查员工</span></div>
             <div class="actions">
-                <button class="btn primary" onclick="quickAudit()" title="一键启动外勤核验流程">🔍 外勤核验</button>
+                <button class="btn primary" onclick="quickAudit()" title="启动外勤审查流程">🔍 开始审查</button>
                 <button class="btn" onclick="saveConversation()" title="保存当前对话到记忆">💾 保存对话</button>
                 <button class="btn danger" onclick="clearSession()" title="清空当前会话">清空会话</button>
             </div>
         </div>
 
+        <section class="workflow-panel" id="workflowPanel" aria-label="实时执行流程图">
+            <div class="workflow-panel-header">
+                <div class="workflow-heading">
+                    <span class="workflow-eyebrow">实时审查</span>
+                    <strong>真实执行流程</strong>
+                    <span class="workflow-summary" id="workflowSummary">等待任务开始</span>
+                </div>
+                <div class="workflow-panel-actions">
+                    <div class="workflow-legend" aria-label="节点状态图例">
+                        <span><i class="legend-dot pending"></i>等待</span>
+                        <span><i class="legend-dot active"></i>运行中</span>
+                        <span><i class="legend-dot completed"></i>完成</span>
+                        <span><i class="legend-dot failed"></i>失败/修复</span>
+                    </div>
+                    <button class="workflow-action" id="workflowExpand" type="button" onclick="toggleWorkflowExpand()">展开画布</button>
+                    <button class="workflow-action" id="workflowToggle" type="button" onclick="toggleWorkflowPanel()">收起</button>
+                </div>
+            </div>
+            <div class="workflow-panel-body">
+                <div class="workflow-viewport" id="workflowViewport">
+                    <div class="workflow-canvas" id="workflowCanvas">
+                        <canvas class="workflow-edge-canvas" id="workflowEdges" aria-hidden="true"></canvas>
+                        <div class="workflow-node-layer" id="workflowNodes"></div>
+                    </div>
+                </div>
+                <div class="workflow-detail" id="workflowDetail" aria-live="polite">
+                    <span class="workflow-detail-kind">分流</span>
+                    <strong>识别请求类型</strong>
+                    <span>选择任意节点查看业务说明和最近执行结果。</span>
+                </div>
+            </div>
+        </section>
+
         <div class="chat-messages" id="messages">
             <div class="welcome-message" id="welcome">
                 <div class="welcome-icon">🔍</div>
                 <div class="welcome-text">
-                    <strong>外勤行程核验审计助手</strong><br>
-                    上传外勤/出差报告文件（.docx/.xlsx），我将自动完成：<br>
-                    1️⃣ 文档结构化解析 2️⃣ 地理里程核验 3️⃣ 异常智能检测 4️⃣ 审计报告生成<br>
-                    <small>输入"审核这份外勤报告"或点击右上角【外勤核验】开始</small>
+                    <strong>企业外勤审查员工</strong><br>
+                    上传员工提交的外勤或出差报告（Word / Excel / PDF / 图片），我将自动完成：<br>
+                    1️⃣ 报告解析 2️⃣ 地理与里程核验 3️⃣ 异常检测 4️⃣ 审查报告生成<br>
+                    <small>输入“审查这份外勤报告”或点击右上角【开始审查】</small>
                 </div>
             </div>
         </div>
@@ -72,7 +105,7 @@
         <!-- 工具状态栏 -->
         <div class="tool-status-bar" id="toolStatus">
             <span class="status-dot"></span>
-            <span id="toolStatusText">Agent 正在思考...</span>
+            <span id="toolStatusText">正在理解您的请求...</span>
         </div>
 
         <!-- 文件预览区 -->
@@ -88,15 +121,12 @@
         <div class="chat-input-area">
             <form class="chat-input-form" onsubmit="sendMessage(event)">
                 <button type="button" class="attach-btn" id="attachBtn" title="选择文件">📎</button>
-                <input type="text" id="messageInput" placeholder="输入消息，Enter 发送...  支持拖拽文件到聊天区" autocomplete="off" />
+                <input type="text" id="messageInput" placeholder="输入审查要求，Enter 发送...  支持拖拽文件到聊天区" autocomplete="off" />
                 <button type="submit" class="send-btn" id="sendBtn">发送</button>
             </form>
-            <input type="file" id="fileInput" style="display:none" multiple onchange="handleFileSelect(event)" />
+            <input type="file" id="fileInput" style="display:none" multiple accept=".docx,.xlsx,.xls,.csv,.txt,.md,.json,.pdf,.pptx,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff" onchange="handleFileSelect(event)" />
         </div>
     </main>
-
-    <!-- axios CDN（用于 HTTP 请求） -->
-    <script src="https://unpkg.com/axios@1.6.0/dist/axios.min.js"></script>
 
     <script src="/static/js/app.js"></script>
 </body>

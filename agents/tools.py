@@ -3,19 +3,20 @@
 包含通用工具 + 外勤行程核验专用工具
 每个工具使用 @tool 装饰器注册
 """
-import base64
 import os
 import json
 import re
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
-from PIL import Image
 from langchain.tools import tool
 import requests
 import docx
 from docx.shared import RGBColor, Pt
 from docx.oxml.ns import qn
+
+from agents.document_parser import DocumentParseError, SUPPORTED_DOCUMENT_EXTENSIONS, extract_document
+from agents.trip_document_parser import parse_trip_document
 
 # ============================================================
 # 路径常量
@@ -127,6 +128,11 @@ def save_memory(title: str, content: str, memory_type: str = "其他") -> str:
     if not os.path.exists(memory_path):
         return f"记忆文件不存在: {memory_path}"
 
+    from agents.evidence import get_persistence_rejection
+    rejection = get_persistence_rejection(title, content, memory_type)
+    if rejection:
+        return f"拒绝保存记忆: {rejection}"
+
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     entry = (
         f"\n### [{datetime.now().strftime('%Y-%m-%d')}] {title}\n"
@@ -179,6 +185,11 @@ def save_knowledge(title: str, content: str, category: str = "通用", tags: str
     if not os.path.exists(knowledge_path):
         return f"知识库文件不存在: {knowledge_path}"
 
+    from agents.evidence import get_persistence_rejection
+    rejection = get_persistence_rejection(title, content, category)
+    if rejection:
+        return f"拒绝保存知识: {rejection}"
+
     date_str = datetime.now().strftime("%Y-%m-%d")
     tags_str = tags if tags else category
     entry = (
@@ -218,13 +229,13 @@ def save_knowledge(title: str, content: str, category: str = "通用", tags: str
 @tool
 def read_local_file(file_path: str) -> str:
     """
-    读取本地文件内容。支持 docx、txt、md、json、csv、图片等格式。
+    读取本地文件内容。支持 Word、Excel、PDF、演示文稿、文本和图片报告。
 
     参数:
     - file_path: 文件的绝对路径
 
     返回:
-    - 文件内容字符串 | 图片Base64信息 | 失败返回错误字符串
+    - 提取后的文件文字内容 | 失败返回业务可读的错误字符串
     """
     if not os.path.exists(file_path):
         alt_path = os.path.join(_UPLOAD_DIR, os.path.basename(file_path))
@@ -241,82 +252,31 @@ def read_local_file(file_path: str) -> str:
             else:
                 return "读取文件失败：文件不存在"
 
-    suffix = os.path.splitext(file_path)[-1].lower()
-    text_suffix = (".txt", ".md", ".json", ".csv", ".py", ".log", ".html")
-    img_suffix = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
-
     try:
-        if suffix == ".docx":
-            doc = docx.Document(file_path)
-            content = ""
-            for paragraph in doc.paragraphs:
-                content += paragraph.text + "\n"
-            # 也读取表格内容
-            for table in doc.tables:
-                content += "\n[表格]\n"
-                for row in table.rows:
-                    cells = [cell.text.strip() for cell in row.cells]
-                    content += " | ".join(cells) + "\n"
-        elif suffix in text_suffix:
-            content = ""
-            for encoding in ["utf-8", "gbk", "gb2312", "utf-8-sig", "gb18030", "cp1252", "latin-1"]:
-                try:
-                    with open(file_path, "r", encoding=encoding) as f:
-                        content = f.read()
-                    break
-                except UnicodeDecodeError:
-                    continue
-            else:
-                return "读取文件失败: 无法识别文件编码"
-        elif suffix in img_suffix:
-            with Image.open(file_path) as img:
-                w, h = img.size
-            with open(file_path, "rb") as f:
-                img_b64 = base64.b64encode(f.read()).decode("utf-8")
-            return f"【图片文件】尺寸：{w}*{h} 格式：{suffix}\n图片Base64：{img_b64}"
-        else:
-            return f"读取文件失败: 暂不支持{suffix}格式文件"
-
+        suffix = os.path.splitext(file_path)[-1].lower()
+        if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
+            return f"读取文件失败：暂不支持 {suffix or '无扩展名'} 格式"
+        extraction = extract_document(file_path)
+        content = extraction.text
         is_memory_file = os.path.basename(file_path) == "memory.md"
         max_len = 10000 if is_memory_file else 5000
         if len(content) > max_len:
             content = content[:max_len] + "\n...内容过长，已截断"
         return content.strip()
+    except DocumentParseError as e:
+        return f"读取文件失败：{e.user_message}"
     except Exception as e:
-        return f"读取文件失败: {str(e)}"
+        return "读取文件失败：文档内容提取过程中发生异常"
 
 
 # ============================================================
 # 外勤行程核验专用工具
 # ============================================================
 
-# 行程字段关键词匹配表（中英文）
-_TRIP_FIELD_PATTERNS = {
-    "employee_name": ["员工姓名", "姓名", "员工", "申请人", "name", "employee"],
-    "trip_date": ["日期", "出行日期", "出差日期", "date"],
-    "departure_time": ["出发时间", "出发时刻", "时间", "time"],
-    "origin": ["出发地", "起点", "出发地点", "出发地址", "origin", "from"],
-    "destination": ["目的地", "终点", "到达地点", "目的地址", "destination", "to"],
-    "reported_mileage": ["里程", "公里数", "申报里程", "距离", "mileage", "distance", "km"],
-    "trip_purpose": ["目的", "事由", "出行目的", "出差事由", "purpose", "reason"],
-    "vehicle_plate": ["车牌", "车牌号", "车辆", "plate", "vehicle"],
-}
-
-
-def _match_field_name(text: str) -> Optional[str]:
-    """将表头文本匹配到标准字段名"""
-    text_lower = text.lower().strip()
-    for field_name, keywords in _TRIP_FIELD_PATTERNS.items():
-        for kw in keywords:
-            if kw in text_lower:
-                return field_name
-    return None
-
-
 @tool
 def extract_trip_data(file_path: str) -> str:
     """
-    解析外勤报告文档（docx/xlsx/txt），提取结构化行程数据。
+    解析外勤报告文档，提取结构化行程数据。
 
     参数:
     - file_path: 文档文件的绝对路径
@@ -324,217 +284,7 @@ def extract_trip_data(file_path: str) -> str:
     返回:
     - JSON格式的行程数据，包含 meta 和 records
     """
-    import json as _json
-
-    if not os.path.exists(file_path):
-        alt = os.path.join(_UPLOAD_DIR, os.path.basename(file_path))
-        if os.path.exists(alt):
-            file_path = alt
-        else:
-            return _json.dumps({"error": f"文件不存在: {file_path}"}, ensure_ascii=False)
-
-    suffix = os.path.splitext(file_path)[-1].lower()
-    records = []
-    parse_errors = []
-
-    try:
-        if suffix == ".docx":
-            doc_obj = docx.Document(file_path)
-
-            # 策略1: 查找表格中的行程数据
-            for table in doc_obj.tables:
-                rows = table.rows
-                if len(rows) < 2:
-                    continue
-
-                # 解析表头行，映射列索引到字段名
-                header_map = {}
-                header_row = rows[0]
-                for col_idx, cell in enumerate(header_row.cells):
-                    field = _match_field_name(cell.text)
-                    if field:
-                        header_map[col_idx] = field
-
-                if len(header_map) < 3:  # 至少要有3个有效字段才算行程表
-                    continue
-
-                # 解析数据行
-                for row in rows[1:]:
-                    record = {}
-                    for col_idx, field_name in header_map.items():
-                        if col_idx < len(row.cells):
-                            val = row.cells[col_idx].text.strip()
-                            if val:
-                                record[field_name] = val
-
-                    # 尝试数值化里程
-                    if "reported_mileage" in record:
-                        try:
-                            mileage_str = re.sub(r'[^\d.]', '', record["reported_mileage"])
-                            record["reported_mileage"] = float(mileage_str) if mileage_str else 0
-                        except ValueError:
-                            record["reported_mileage"] = 0
-
-                    if len(record) >= 3:
-                        record["record_id"] = (
-                            f"{record.get('employee_name', 'unknown')}_"
-                            f"{record.get('trip_date', 'unknown')}_"
-                            f"{len(records)}"
-                        )
-                        records.append(record)
-
-            # 策略2: 如果没有表格，从段落文本中提取
-            if not records:
-                text = "\n".join([p.text for p in doc_obj.paragraphs if p.text.strip()])
-                # 用 LLM 辅助解析时返回原始文本
-                if text:
-                    return _json.dumps({
-                        "meta": {
-                            "file_name": os.path.basename(file_path),
-                            "parse_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            "record_count": 0,
-                            "parse_method": "fallback_text",
-                            "parse_errors": ["文档中未找到结构化表格，请人工检查或使用 read_local_file 查看原始内容"]
-                        },
-                        "records": [],
-                        "raw_text_preview": text[:2000]
-                    }, ensure_ascii=False, indent=2)
-
-        elif suffix == ".xlsx":
-            try:
-                import openpyxl
-                wb = openpyxl.load_workbook(file_path, data_only=True)
-                ws = wb.active
-
-                all_rows = list(ws.iter_rows(values_only=True))
-                if len(all_rows) < 2:
-                    return _json.dumps({"error": "Excel文件行数不足"}, ensure_ascii=False)
-
-                header_map = {}
-                header_row = all_rows[0]
-                for col_idx, cell_val in enumerate(header_row):
-                    if cell_val:
-                        field = _match_field_name(str(cell_val))
-                        if field:
-                            header_map[col_idx] = field
-
-                if len(header_map) < 3:
-                    return _json.dumps({
-                        "error": "无法识别Excel表头字段",
-                        "headers_found": [str(c) for c in header_row if c]
-                    }, ensure_ascii=False)
-
-                for row in all_rows[1:]:
-                    record = {}
-                    for col_idx, field_name in header_map.items():
-                        if col_idx < len(row) and row[col_idx] is not None:
-                            val = str(row[col_idx]).strip()
-                            if val and val != "None":
-                                record[field_name] = val
-
-                    if "reported_mileage" in record:
-                        try:
-                            record["reported_mileage"] = float(re.sub(r'[^\d.]', '', record["reported_mileage"]))
-                        except ValueError:
-                            record["reported_mileage"] = 0
-
-                    if len(record) >= 3:
-                        record["record_id"] = (
-                            f"{record.get('employee_name', 'unknown')}_"
-                            f"{record.get('trip_date', 'unknown')}_"
-                            f"{len(records)}"
-                        )
-                        records.append(record)
-
-                wb.close()
-            except ImportError:
-                return _json.dumps({"error": "openpyxl 未安装，无法解析 xlsx 文件"}, ensure_ascii=False)
-
-        elif suffix in (".txt", ".md", ".csv"):
-            content = ""
-            for enc in ["utf-8", "gbk", "utf-8-sig", "gb2312"]:
-                try:
-                    with open(file_path, "r", encoding=enc) as f:
-                        content = f.read()
-                    break
-                except UnicodeDecodeError:
-                    continue
-
-            if not content:
-                return _json.dumps({"error": "无法读取文件编码"}, ensure_ascii=False)
-
-            # CSV 尝试
-            if suffix == ".csv":
-                lines = content.strip().split("\n")
-                if len(lines) >= 2:
-                    headers = [h.strip() for h in lines[0].split(",")]
-                    header_map = {}
-                    for col_idx, h in enumerate(headers):
-                        field = _match_field_name(h)
-                        if field:
-                            header_map[col_idx] = field
-
-                    if len(header_map) >= 3:
-                        for line in lines[1:]:
-                            cells = [c.strip() for c in line.split(",")]
-                            record = {}
-                            for col_idx, field_name in header_map.items():
-                                if col_idx < len(cells) and cells[col_idx]:
-                                    record[field_name] = cells[col_idx]
-
-                            if "reported_mileage" in record:
-                                try:
-                                    record["reported_mileage"] = float(re.sub(r'[^\d.]', '', record["reported_mileage"]))
-                                except ValueError:
-                                    record["reported_mileage"] = 0
-
-                            if len(record) >= 3:
-                                record["record_id"] = (
-                                    f"{record.get('employee_name', 'unknown')}_"
-                                    f"{record.get('trip_date', 'unknown')}_"
-                                    f"{len(records)}"
-                                )
-                                records.append(record)
-
-            if not records:
-                return _json.dumps({
-                    "meta": {
-                        "file_name": os.path.basename(file_path),
-                        "parse_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "record_count": 0,
-                        "parse_method": "fallback_text",
-                        "parse_errors": ["纯文本格式无法自动提取，请使用 read_local_file 查看后手动提取"]
-                    },
-                    "records": [],
-                    "raw_text_preview": content[:2000]
-                }, ensure_ascii=False, indent=2)
-
-        else:
-            return _json.dumps({"error": f"不支持的文件格式: {suffix}"}, ensure_ascii=False)
-
-    except Exception as e:
-        parse_errors.append(str(e))
-
-    # 检查必填字段
-    for rec in records:
-        missing = []
-        for field in ["employee_name", "trip_date", "origin", "destination"]:
-            if field not in rec or not rec[field]:
-                missing.append(field)
-        if missing:
-            parse_errors.append(f"记录 {rec.get('record_id', '?')} 缺少字段: {', '.join(missing)}")
-
-    result = {
-        "meta": {
-            "file_name": os.path.basename(file_path),
-            "parse_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "record_count": len(records),
-            "parse_errors": parse_errors
-        },
-        "records": records
-    }
-
-    return _json.dumps(result, ensure_ascii=False, indent=2)
+    return json.dumps(parse_trip_document(file_path), ensure_ascii=False, indent=2)
 
 
 @tool
@@ -549,66 +299,10 @@ def geocode_address(address: str) -> str:
     - JSON: {original, standardized, lng, lat, adcode, status}
     """
     import json as _json
-    from agents.mcp_services import call_mcp_tool
+    from agents.geo import geocode_address_data
 
-    # 尝试通过 MCP 调用高德地理编码
-    result = call_mcp_tool("maps-geocode", address=address)
-
-    if result:
-        try:
-            if isinstance(result, str):
-                result = _json.loads(result)
-            return _json.dumps({
-                "original": address,
-                "standardized": result.get("formatted_address", result.get("address", address)),
-                "lng": result.get("lng", result.get("location", {}).get("lng", 0)),
-                "lat": result.get("lat", result.get("location", {}).get("lat", 0)),
-                "adcode": result.get("adcode", ""),
-                "status": "success"
-            }, ensure_ascii=False, indent=2)
-        except Exception as e:
-            pass  # 解析失败回退到 REST API
-
-    # MCP 调用失败，降级到高德 REST API
-    from agents.mcp_services import get_amap_api_key
-    api_key = get_amap_api_key()
-    if not api_key:
-        return _json.dumps({
-            "original": address, "standardized": address,
-            "lng": 0, "lat": 0, "status": "geocode_failed",
-            "error": "高德 API Key 不可用"
-        }, ensure_ascii=False, indent=2)
-
-    try:
-        url = "https://restapi.amap.com/v3/geocode/geo"
-        resp = requests.get(url, params={
-            "key": api_key, "address": address, "output": "JSON"
-        }, timeout=10)
-
-        data = resp.json()
-        if data.get("status") == "1" and data.get("geocodes"):
-            geo = data["geocodes"][0]
-            location = geo.get("location", "0,0").split(",")
-            return _json.dumps({
-                "original": address,
-                "standardized": geo.get("formatted_address", address),
-                "lng": float(location[0]) if len(location) >= 2 else 0,
-                "lat": float(location[1]) if len(location) >= 2 else 0,
-                "adcode": geo.get("adcode", ""),
-                "status": "success_via_rest"
-            }, ensure_ascii=False, indent=2)
-        else:
-            return _json.dumps({
-                "original": address, "standardized": address,
-                "lng": 0, "lat": 0, "status": "geocode_failed",
-                "error": "地址无法识别，建议补充详细地址信息"
-            }, ensure_ascii=False, indent=2)
-    except Exception as e:
-        return _json.dumps({
-            "original": address, "standardized": address,
-            "lng": 0, "lat": 0, "status": "geocode_error",
-            "error": str(e)
-        }, ensure_ascii=False, indent=2)
+    # 统一委托给带 LRU、REST、MCP 降级的地理服务。
+    return _json.dumps(geocode_address_data(address), ensure_ascii=False, indent=2)
 
 
 @tool
@@ -624,104 +318,10 @@ def calculate_route_mileage(origin: str, destination: str) -> str:
     - JSON: {origin, destination, distance_km, duration_min, route_summary, status}
     """
     import json as _json
-    from agents.mcp_services import call_mcp_tool, get_amap_api_key
+    from agents.geo import route_mileage_data
 
-    # 尝试通过 MCP 调用高德驾车路线规划
-    result = call_mcp_tool("maps-direction-driving", origin=origin, destination=destination)
-
-    if result:
-        try:
-            if isinstance(result, str):
-                result = _json.loads(result)
-            route = result.get("route", {})
-            paths = route.get("paths", [])
-            if paths:
-                path = paths[0]
-                return _json.dumps({
-                    "origin": origin,
-                    "destination": destination,
-                    "distance_km": round(path.get("distance", 0) / 1000, 1),
-                    "duration_min": round(path.get("duration", 0) / 60, 0),
-                    "route_summary": "高德推荐路线",
-                    "status": "success"
-                }, ensure_ascii=False, indent=2)
-        except Exception:
-            pass  # 解析失败回退到 REST API
-
-    # MCP 失败，降级到 REST API
-    api_key = get_amap_api_key()
-    if not api_key:
-        return _json.dumps({
-            "origin": origin, "destination": destination,
-            "distance_km": 0, "duration_min": 0,
-            "status": "amap_unavailable", "error": "高德 API Key 不可用"
-        }, ensure_ascii=False, indent=2)
-
-    try:
-        # Step 1: 地理编码出发地和目的地
-        geo_url = "https://restapi.amap.com/v3/geocode/geo"
-        origin_resp = requests.get(geo_url, params={
-            "key": api_key, "address": origin, "output": "JSON"
-        }, timeout=10).json()
-        dest_resp = requests.get(geo_url, params={
-            "key": api_key, "address": destination, "output": "JSON"
-        }, timeout=10).json()
-
-        if origin_resp.get("status") != "1" or not origin_resp.get("geocodes"):
-            return _json.dumps({
-                "origin": origin, "destination": destination,
-                "distance_km": 0, "duration_min": 0,
-                "status": "geocode_failed",
-                "error": f"出发地无法识别: {origin}"
-            }, ensure_ascii=False, indent=2)
-
-        if dest_resp.get("status") != "1" or not dest_resp.get("geocodes"):
-            return _json.dumps({
-                "origin": origin, "destination": destination,
-                "distance_km": 0, "duration_min": 0,
-                "status": "geocode_failed",
-                "error": f"目的地无法识别: {destination}"
-            }, ensure_ascii=False, indent=2)
-
-        origin_loc = origin_resp["geocodes"][0]["location"]
-        dest_loc = dest_resp["geocodes"][0]["location"]
-
-        # Step 2: 驾车路线规划
-        dir_url = "https://restapi.amap.com/v3/direction/driving"
-        dir_resp = requests.get(dir_url, params={
-            "key": api_key,
-            "origin": origin_loc,
-            "destination": dest_loc,
-            "extensions": "base",
-            "output": "JSON"
-        }, timeout=10).json()
-
-        if dir_resp.get("status") == "1" and dir_resp.get("route", {}).get("paths"):
-            path = dir_resp["route"]["paths"][0]
-            return _json.dumps({
-                "origin": origin,
-                "destination": destination,
-                "origin_coord": origin_loc,
-                "dest_coord": dest_loc,
-                "distance_km": round(int(path.get("distance", 0)) / 1000, 1),
-                "duration_min": round(int(path.get("duration", 0)) / 60, 0),
-                "route_summary": f"高德驾车路线 ({origin_resp['geocodes'][0].get('formatted_address', origin)} → {dest_resp['geocodes'][0].get('formatted_address', destination)})",
-                "status": "success_via_rest"
-            }, ensure_ascii=False, indent=2)
-        else:
-            return _json.dumps({
-                "origin": origin, "destination": destination,
-                "distance_km": 0, "duration_min": 0,
-                "status": "route_failed",
-                "error": "无法规划驾车路线"
-            }, ensure_ascii=False, indent=2)
-
-    except Exception as e:
-        return _json.dumps({
-            "origin": origin, "destination": destination,
-            "distance_km": 0, "duration_min": 0,
-            "status": "error", "error": str(e)
-        }, ensure_ascii=False, indent=2)
+    # 统一委托给带 LRU、REST、MCP 降级的路线服务。
+    return _json.dumps(route_mileage_data(origin, destination), ensure_ascii=False, indent=2)
 
 
 @tool
@@ -788,68 +388,15 @@ def check_historical_patterns(employee: str, location: str) -> str:
     import json as _json
 
     try:
-        from agents.rag import get_rag
-        rag = get_rag()
-
-        # 构造查询：员工 + 地点 + 外勤
-        query = f"{employee} {location} 外勤 行程"
-        result = rag.search(query, top_k=10)
-
-        if not result.get("found"):
-            return _json.dumps({
-                "employee": employee,
-                "location": location,
-                "visit_count": 0,
-                "is_regular": False,
-                "historical_mileage_avg": 0,
-                "first_seen": None,
-                "patterns": [],
-                "note": "未找到该员工的历史出行记录"
-            }, ensure_ascii=False, indent=2)
-
-        # 解析检索结果，提取里程和时间信息
-        raw_entries = result.get("raw", [])
-        visits = []
-        mileages = []
-        for entry in raw_entries:
-            title = entry.get("title", "")
-            if employee in title or location in title:
-                visits.append({"title": title, "relevance": entry.get("relevance", 0)})
-
-        # 从 formatted 内容中提取里程数值
-        formatted = result.get("formatted", "")
-        mileage_matches = re.findall(r'里程[：:]\s*(\d+\.?\d*)\s*(?:km|公里)?', formatted)
-        for m in mileage_matches:
-            try:
-                mileages.append(float(m))
-            except ValueError:
-                pass
-
-        visit_count = len(visits) + len(mileage_matches)
+        from agents.history import analyze_historical_pattern
         from config import VERIFY_CONFIG
-        threshold = VERIFY_CONFIG.get("regular_location_threshold", 3)
-        is_regular = visit_count >= threshold
 
-        avg_mileage = round(sum(mileages) / len(mileages), 1) if mileages else 0
-
-        return _json.dumps({
-            "employee": employee,
-            "location": location,
-            "visit_count": visit_count,
-            "is_regular": is_regular,
-            "historical_mileage_avg": avg_mileage,
-            "first_seen": visits[0]["title"] if visits else None,
-            "patterns": visits[:5],
-            "note": "常规地点" if is_regular else "首次或低频访问地点，需关注"
-        }, ensure_ascii=False, indent=2)
-
-    except ImportError:
-        return _json.dumps({
-            "employee": employee, "location": location,
-            "visit_count": 0, "is_regular": False,
-            "historical_mileage_avg": 0, "patterns": [],
-            "note": "RAG 知识库不可用，无法查询历史模式"
-        }, ensure_ascii=False, indent=2)
+        result = analyze_historical_pattern(
+            employee=employee,
+            location=location,
+            regular_threshold=VERIFY_CONFIG.get("regular_location_threshold", 3),
+        )
+        return _json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as e:
         return _json.dumps({
             "employee": employee, "location": location,
@@ -876,148 +423,10 @@ def generate_audit_report(findings_json: str) -> str:
     except _json.JSONDecodeError:
         return f"# 审计报告生成失败\n\n无法解析输入数据，请检查JSON格式。\n\n原始输入:\n```\n{findings_json[:500]}\n```"
 
-    meta = findings.get("meta", {})
-    records = findings.get("records", [])
-    anomalies = findings.get("anomalies", [])
+    from agents.report import build_audit_report
 
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    report = f"""# 🔍 外勤行程核验审计报告
-
-## 一、基本信息
-
-| 项目 | 内容 |
-|------|------|
-| 审计日期 | {now} |
-| 审计文件 | {meta.get('file_name', '未知')} |
-| 行程总数 | {meta.get('record_count', len(records))} 条 |
-| 异常数量 | {len([a for a in anomalies if isinstance(a, dict) and a.get('overall_risk_score', 0) >= 0.5])} 条 |
-| 核验工具 | 企业外勤核验智能Agent v1.0（高德地图MCP） |
-
-## 二、核验结论
-
-"""
-
-    # 统计状态
-    green_count = 0
-    yellow_count = 0
-    red_count = 0
-    for rec in records:
-        mileage_result = rec.get("mileage_comparison", {})
-        status = mileage_result.get("status", "unknown")
-        if status == "green":
-            green_count += 1
-        elif status == "yellow":
-            yellow_count += 1
-        elif status == "red":
-            red_count += 1
-
-    total_risk = 0
-    anomaly_count = 0
-    for a in anomalies:
-        if isinstance(a, dict):
-            score = a.get("overall_risk_score", 0)
-            if score >= 0.5:
-                anomaly_count += 1
-            total_risk = max(total_risk, score)
-
-    if total_risk >= 0.8:
-        risk_level = "🔴 高风险"
-    elif total_risk >= 0.5:
-        risk_level = "🟡 中风险"
-    else:
-        risk_level = "🟢 低风险"
-
-    report += f"""| 统计项 | 数量 |
-|--------|------|
-| 🟢 正常通过 | {green_count} 条 |
-| 🟡 预警关注 | {yellow_count} 条 |
-| 🔴 异常需复核 | {red_count} 条 |
-| **整体风险等级** | **{risk_level}** |
-
-## 三、逐条核验详情
-
-"""
-
-    for i, rec in enumerate(records):
-        report += f"### 记录{i + 1}: {rec.get('employee_name', '?')} {rec.get('trip_date', '?')} {rec.get('origin', '?')} → {rec.get('destination', '?')}\n\n"
-
-        geo_origin = rec.get("geo_origin", {})
-        geo_dest = rec.get("geo_dest", {})
-        mileage = rec.get("mileage_comparison", {})
-        hist = rec.get("historical_check", {})
-
-        status_emoji = {"green": "🟢", "yellow": "🟡", "red": "🔴", "unverified": "⚪"}.get(
-            mileage.get("status", "unknown"), "⚪"
-        )
-
-        report += f"| 项目 | 申报值 | 核验值 | 状态 |\n"
-        report += f"|------|--------|--------|------|\n"
-        report += f"| 出发地 | {rec.get('origin', '?')} | {geo_origin.get('standardized', '未核验')} | ✅ |\n"
-        report += f"| 目的地 | {rec.get('destination', '?')} | {geo_dest.get('standardized', '未核验')} | ✅ |\n"
-        reported_km = rec.get('reported_mileage', 0)
-        actual_km = mileage.get('actual_km', 0)
-        report += f"| 里程 | {reported_km}km | {actual_km}km | {status_emoji} 偏差{mileage.get('discrepancy_pct', 0)}% |\n"
-        report += f"| 预计耗时 | - | {mileage.get('duration_min', '?')}分钟 | - |\n"
-
-        # 历史检测
-        is_regular = hist.get("is_regular", False)
-        visit_count = hist.get("visit_count", 0)
-        report += f"\n- **历史模式**: {'✅ 常规地点' if is_regular else '⚠️ 新地点/低频'} (历史访问 {visit_count} 次)"
-        report += f"\n- **出行目的**: {rec.get('trip_purpose', '未填写')}"
-        report += f"\n- **车牌号**: {rec.get('vehicle_plate', '未填写')}"
-
-        # 该记录的异常
-        rec_anomalies = [a for a in anomalies if isinstance(a, dict) and a.get("record_id") == rec.get("record_id")]
-        if rec_anomalies:
-            for anom_list in rec_anomalies:
-                items = anom_list.get("anomalies", [anom_list])
-                for a in items:
-                    if isinstance(a, dict) and a.get("confidence", 0) >= 0.5:
-                        conf = a.get("confidence", 0)
-                        flag = "🔴" if conf >= 0.8 else "🟡"
-                        report += f"\n- {flag} **异常**: {a.get('description', '')} (置信度: {conf:.0%})"
-
-        report += "\n\n---\n\n"
-
-    # 异常汇总
-    high_risk = [a for a in anomalies if isinstance(a, dict) and a.get("overall_risk_score", 0) >= 0.8]
-    mid_risk = [a for a in anomalies if isinstance(a, dict) and 0.5 <= a.get("overall_risk_score", 0) < 0.8]
-
-    if high_risk or mid_risk:
-        report += "## 四、异常汇总\n\n"
-
-        if high_risk:
-            report += "### 🔴 高风险项（需人工复核）\n\n"
-            for a in high_risk:
-                report += f"- **记录**: {a.get('record_id', '?')}\n"
-                for item in a.get("anomalies", []):
-                    report += f"  - {item.get('type', '?')}: {item.get('description', '?')} (置信度: {item.get('confidence', 0):.0%})\n"
-                    report += f"    证据: {item.get('evidence', '无')}\n"
-                report += f"  - **处理建议**: {a.get('recommendation', '建议人工核查')}\n\n"
-
-        if mid_risk:
-            report += "### 🟡 中风险项（建议关注）\n\n"
-            for a in mid_risk:
-                report += f"- **记录**: {a.get('record_id', '?')}\n"
-                for item in a.get("anomalies", []):
-                    report += f"  - {item.get('type', '?')}: {item.get('description', '?')} (置信度: {item.get('confidence', 0):.0%})\n"
-                report += "\n"
-
-    report += "## 五、系统说明\n\n"
-    report += f"""| 项目 | 说明 |
-|------|------|
-| 地理数据来源 | 高德地图 MCP 服务 |
-| 历史数据来源 | memory.md（RAG 向量检索） |
-| 里程偏差红色阈值 | 15% |
-| 里程偏差黄色阈值 | 5% |
-| 时间冲突判定 | 30分钟内 |
-| 常规地点判定 | 历史访问 ≥ 3 次 |
-| 报告生成时间 | {now} |
-| 核验工具版本 | 企业外勤核验智能Agent v1.0 |
-"""
-
-    return report
+    # 报告由统一的确定性生成器输出，避免模型和工具模板不一致。
+    return build_audit_report(findings)
 
 
 @tool

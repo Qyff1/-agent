@@ -9,6 +9,17 @@ import os
 import threading
 from typing import Optional, Dict, Any
 
+from config import VERIFY_CONFIG
+
+
+_MCP_TOOLS_CACHE = []
+_MCP_INITIALIZED = False
+_MCP_INIT_LOCK = threading.Lock()
+MCP_TOOL_ALIASES = {
+    "maps-geocode": "maps_geo",
+    "maps-direction-driving": "maps_direction_driving",
+}
+
 # ============================================================
 # MCP 服务注册表 - 在此添加你的 MCP 服务
 # ============================================================
@@ -34,12 +45,32 @@ MCP_SERVICES = [
 
 def get_enabled_mcp_services() -> list:
     """返回所有已启用的 MCP 服务列表（供前端展示）"""
-    return [s for s in MCP_SERVICES if s.get("enabled", False)]
+    return [
+        service
+        for service in MCP_SERVICES
+        if service.get("enabled", False)
+        and service.get("config", {}).get("api_key", "").strip()
+    ]
 
 
 def get_all_mcp_services() -> list:
     """返回所有 MCP 服务列表（供管理界面使用）"""
-    return MCP_SERVICES
+    services = []
+    for service in MCP_SERVICES:
+        config = service.get("config", {})
+        configured = bool(config.get("api_key", "").strip())
+        services.append({
+            "name": service.get("name", ""),
+            "display_name": service.get("display_name", ""),
+            "description": service.get("description", ""),
+            "enabled": bool(service.get("enabled", False) and configured),
+            "configured": configured,
+            "config": {
+                "transport": config.get("transport", ""),
+                "url": config.get("url", ""),
+            },
+        })
+    return services
 
 
 def initialize_mcp_services():
@@ -47,37 +78,48 @@ def initialize_mcp_services():
     初始化所有已启用的MCP服务并返回合并后的工具列表
     供 model.py 调用以绑定到agent
     """
-    enabled_services = get_enabled_mcp_services()
-    if not enabled_services:
-        return []
+    global _MCP_INITIALIZED, _MCP_TOOLS_CACHE
+    with _MCP_INIT_LOCK:
+        if _MCP_INITIALIZED:
+            return list(_MCP_TOOLS_CACHE)
 
-    client_config = {}
-    for service in enabled_services:
-        config = service["config"]
-        api_key = config.get("api_key", "")
-        url = config["url"]
-        if api_key:
-            url = f"{url}?key={api_key}"
-
-        client_config[service["name"]] = {
-            "transport": config["transport"],
-            "url": url
-        }
-
-    async def _get_all_tools():
-        client = MultiServerMCPClient(client_config)
-        try:
-            tools = await client.get_tools()
-            return tools
-        except Exception as e:
-            print(f"获取MCP工具时发生错误: {e}")
+        enabled_services = get_enabled_mcp_services()
+        if not enabled_services:
+            _MCP_INITIALIZED = True
             return []
 
-    try:
-        return asyncio.run(_get_all_tools())
-    except Exception as e:
-        print(f"MCP服务初始化失败: {e}")
-        return []
+        client_config = {}
+        for service in enabled_services:
+            config = service["config"]
+            api_key = config.get("api_key", "")
+            url = config["url"]
+            if api_key:
+                url = f"{url}?key={api_key}"
+
+            client_config[service["name"]] = {
+                "transport": config["transport"],
+                "url": url
+            }
+
+        async def _get_all_tools():
+            client = MultiServerMCPClient(client_config)
+            try:
+                tools = await asyncio.wait_for(
+                    client.get_tools(),
+                    timeout=VERIFY_CONFIG["mcp_timeout_seconds"],
+                )
+                return tools
+            except Exception as e:
+                print(f"获取MCP工具时发生错误: {e}")
+                return []
+
+        try:
+            _MCP_TOOLS_CACHE = asyncio.run(_get_all_tools())
+        except Exception as e:
+            print(f"MCP服务初始化失败: {e}")
+            _MCP_TOOLS_CACHE = []
+        _MCP_INITIALIZED = True
+        return list(_MCP_TOOLS_CACHE)
 
 
 # ============================================================
@@ -90,8 +132,12 @@ def get_mcp_tool_map() -> Dict[str, Any]:
     供 geocode_address、calculate_route_mileage 等自定义工具
     直接调用已绑定的高德 MCP 工具
     """
-    from agents.tools import TOOLS
-    return {t.name: t for t in TOOLS if hasattr(t, 'name')}
+    tools = initialize_mcp_services()
+    tool_map = {t.name: t for t in tools if hasattr(t, 'name')}
+    for alias, actual_name in MCP_TOOL_ALIASES.items():
+        if actual_name in tool_map:
+            tool_map[alias] = tool_map[actual_name]
+    return tool_map
 
 
 def call_mcp_tool(tool_name: str, **kwargs) -> Optional[Dict[str, Any]]:
@@ -126,11 +172,27 @@ def call_mcp_tool(tool_name: str, **kwargs) -> Optional[Dict[str, Any]]:
         except RuntimeError:
             loop = None
 
-        if loop is not None and loop.is_running():
-            # 在已有事件循环中运行（Flask 异步上下文）
-            return asyncio.run_coroutine_threadsafe(_invoke(), loop).result(timeout=30)
-        else:
+        if loop is None or not loop.is_running():
             return asyncio.run(_invoke())
+
+        # 同一线程内阻塞正在运行的事件循环会死锁，改由独立线程执行。
+        result_holder = {}
+
+        def _run_in_thread():
+            try:
+                result_holder["result"] = asyncio.run(_invoke())
+            except Exception as error:
+                result_holder["error"] = error
+
+        worker = threading.Thread(target=_run_in_thread, daemon=True)
+        worker.start()
+        worker.join(timeout=VERIFY_CONFIG["mcp_timeout_seconds"])
+        if worker.is_alive():
+            print(f"[MCP Bridge] 调用 '{tool_name}' 超时")
+            return None
+        if "error" in result_holder:
+            raise result_holder["error"]
+        return result_holder.get("result")
     except Exception as e:
         print(f"[MCP Bridge] 异步调用 '{tool_name}' 异常: {e}")
         return None

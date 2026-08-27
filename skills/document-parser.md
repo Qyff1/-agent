@@ -1,7 +1,7 @@
 ---
 name: document-parser
 display_name: 外勤文档解析
-description: 解析外勤报告文档(docx/xlsx/txt)，提取结构化行程数据，输出JSON格式供下游核验
+description: 解析 Word、Excel、PDF、图片等外勤报告，提取结构化行程数据供下游核验
 enabled: true
 trigger_keywords:
   - 解析
@@ -24,8 +24,8 @@ trigger_keywords:
 
 ## 任务流程
 
-1. 先使用 `read_local_file` 查看文件原始内容，了解文档结构
-2. 调用 `extract_trip_data` 工具解析上传的文档文件
+1. 读取上传报告的正文、表格和必要的 OCR 文字
+2. 自动定位外勤数据表头，并转换为统一的行程记录
 3. 对每条行程记录，确认以下字段完整性：
    - employee_name: 员工姓名
    - trip_date: 出行日期 (YYYY-MM-DD)
@@ -40,9 +40,12 @@ trigger_keywords:
 
 ## 支持的文档格式
 
-- **docx Word文档**: 优先识别表格数据，自动匹配列头到标准字段；无表格时回退到段落文本提取
-- **xlsx Excel表格**: 读取第一个工作表，映射表头到标准字段
-- **txt/csv 纯文本**: CSV 自动解析；纯文本返回原始内容供 LLM 提取
+- **Word（docx）**：读取正文、页眉页脚和全部表格；标准结构失败时使用兼容模式
+- **Excel（xlsx/xls）**：读取全部可见工作表，并自动跳过标题说明行定位表头
+- **CSV/文本/JSON**：自动识别常见中文编码、CSV 分隔符和 JSON 记录数组
+- **PDF**：优先读取文字层；扫描件或乱码文字层自动改用本地 OCR
+- **图片**：对 jpg、png、webp、bmp、tif 等报告图片执行本地 OCR
+- **演示文稿（pptx）**：读取全部页面中的文本框和表格
 
 ## 输出格式
 
@@ -72,7 +75,8 @@ trigger_keywords:
 ```
 
 ## 注意事项
-- 支持 docx 表格、普通段落文本、xlsx 表格自动识别
-- 如文档格式不标准，尽力提取并用 parse_errors 记录无法解析的部分
+- 解析器必须返回真实执行结果，不得声称不存在已经接入的格式能力
+- 如文档格式不标准，保留正文供智能提取，并用 parse_errors 记录真实缺口
+- 用户界面只展示业务步骤和安全错误，不展示内部函数名、参数或服务器路径
 - 每条记录必须有唯一 record_id（格式: 员工姓名_日期_序号）
 - 完成后自动进入下一步：地理信息核验

@@ -8,6 +8,7 @@ storage/
 data/memory.md
 
 # Python
+.venv/
 __pycache__/
 *.pyc
 *.pyo

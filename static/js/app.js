@@ -5,6 +5,383 @@
         var sessionId = null;
         var attachedFiles = [];  // 待上传的文件列表
         var currentStreamAbort = null;  // 当前流式请求的 AbortController
+        var workflowDefinition = null;
+        var workflowNodeStates = {};
+        var workflowEdgeStates = {};
+        var workflowRuntime = {};
+        var selectedWorkflowNode = 'router';
+
+        // 使用浏览器原生 fetch，避免控制面板依赖外部 CDN。
+        var httpClient = {
+            get: function(url) {
+                return requestJson(url, { method: 'GET' });
+            },
+            post: function(url, data) {
+                var isFormData = data instanceof FormData;
+                var options = {
+                    method: 'POST',
+                    body: isFormData ? data : JSON.stringify(data || {})
+                };
+                if (!isFormData) {
+                    options.headers = { 'Content-Type': 'application/json' };
+                }
+                return requestJson(url, options);
+            }
+        };
+
+        async function requestJson(url, options) {
+            var response = await fetch(url, options);
+            var data;
+            try {
+                data = await response.json();
+            } catch (e) {
+                data = { error: '服务返回了非 JSON 响应' };
+            }
+            if (!response.ok) {
+                var error = new Error(data.error || ('请求失败: HTTP ' + response.status));
+                error.response = { status: response.status, data: data };
+                throw error;
+            }
+            return { data: data, status: response.status };
+        }
+
+        // ============================================================
+        // 真实工作流画布
+        // ============================================================
+        async function loadWorkflowGraph() {
+            try {
+                var resp = await httpClient.get(API_BASE + '/workflow_graph');
+                workflowDefinition = resp.data;
+                renderWorkflowGraph();
+                resetWorkflowGraph(false);
+            } catch (error) {
+                document.getElementById('workflowSummary').textContent = '流程图加载失败：' + error.message;
+            }
+        }
+
+        function renderWorkflowGraph() {
+            if (!workflowDefinition) return;
+            var canvas = document.getElementById('workflowCanvas');
+            var nodeLayer = document.getElementById('workflowNodes');
+            var size = workflowDefinition.canvas || { width: 900, height: 800 };
+            canvas.style.width = size.width + 'px';
+            canvas.style.height = size.height + 'px';
+            nodeLayer.innerHTML = '';
+
+            (workflowDefinition.nodes || []).forEach(function(node) {
+                var button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'workflow-node-card pending';
+                button.dataset.nodeId = node.id;
+                button.style.left = node.x + 'px';
+                button.style.top = node.y + 'px';
+                button.setAttribute('aria-label', node.label + '：' + node.description);
+
+                var dot = document.createElement('span');
+                dot.className = 'workflow-node-status';
+                dot.setAttribute('aria-hidden', 'true');
+
+                var content = document.createElement('span');
+                content.className = 'workflow-node-content';
+
+                var kind = document.createElement('span');
+                kind.className = 'workflow-node-kind';
+                var kindText = document.createElement('span');
+                kindText.textContent = node.kind;
+                var elapsed = document.createElement('span');
+                elapsed.className = 'workflow-node-elapsed';
+                elapsed.textContent = '等待';
+                kind.appendChild(kindText);
+                kind.appendChild(elapsed);
+
+                var label = document.createElement('strong');
+                label.className = 'workflow-node-label';
+                label.textContent = node.label;
+
+                var description = document.createElement('span');
+                description.className = 'workflow-node-description';
+                description.textContent = node.description;
+
+                content.appendChild(kind);
+                content.appendChild(label);
+                content.appendChild(description);
+                button.appendChild(dot);
+                button.appendChild(content);
+                button.addEventListener('click', function() {
+                    selectWorkflowNode(node.id);
+                });
+                nodeLayer.appendChild(button);
+            });
+
+            requestAnimationFrame(drawWorkflowEdges);
+        }
+
+        function resetWorkflowGraph(updateSummary) {
+            if (!workflowDefinition) return;
+            workflowNodeStates = {};
+            workflowEdgeStates = {};
+            workflowRuntime = {};
+            (workflowDefinition.nodes || []).forEach(function(node) {
+                workflowNodeStates[node.id] = 'pending';
+            });
+            (workflowDefinition.edges || []).forEach(function(edge) {
+                workflowEdgeStates[edge.id] = 'pending';
+            });
+            if (updateSummary !== false) {
+                document.getElementById('workflowSummary').textContent = '请求已发送，等待路由';
+            }
+            updateWorkflowNodes();
+            drawWorkflowEdges();
+            selectWorkflowNode('router');
+        }
+
+        function applyWorkflowEvent(data) {
+            if (!workflowDefinition) return;
+            if (data.reset) resetWorkflowGraph(false);
+
+            if (data.node && data.status) {
+                workflowNodeStates[data.node] = data.status;
+                workflowRuntime[data.node] = {
+                    text: data.text || '',
+                    elapsed_ms: data.elapsed_ms
+                };
+            }
+
+            (data.activate_nodes || []).forEach(function(nodeId) {
+                if (workflowNodeStates[nodeId] !== 'completed') workflowNodeStates[nodeId] = 'active';
+            });
+            (data.skip_nodes || []).forEach(function(nodeId) {
+                if (workflowNodeStates[nodeId] === 'pending') workflowNodeStates[nodeId] = 'skipped';
+                (workflowDefinition.edges || []).forEach(function(edge) {
+                    if (edge.target === nodeId && workflowEdgeStates[edge.id] === 'pending') {
+                        workflowEdgeStates[edge.id] = 'skipped';
+                    }
+                });
+            });
+            (data.active_edges || []).forEach(function(edgeId) {
+                if (workflowEdgeStates[edgeId] !== 'completed') workflowEdgeStates[edgeId] = 'active';
+            });
+            (data.complete_edges || []).forEach(function(edgeId) {
+                workflowEdgeStates[edgeId] = 'completed';
+            });
+
+            var panel = document.getElementById('workflowPanel');
+            panel.classList.remove('collapsed');
+            document.getElementById('workflowToggle').textContent = '收起';
+            updateWorkflowNodes();
+            drawWorkflowEdges();
+            updateWorkflowSummary(data.text || '流程状态已更新');
+
+            var focusNode = (data.activate_nodes || [])[0] || data.node;
+            if (focusNode) {
+                selectWorkflowNode(focusNode);
+                scrollWorkflowNodeIntoView(focusNode);
+            }
+        }
+
+        function updateWorkflowNodes() {
+            if (!workflowDefinition) return;
+            (workflowDefinition.nodes || []).forEach(function(node) {
+                var card = document.querySelector('.workflow-node-card[data-node-id="' + node.id + '"]');
+                if (!card) return;
+                var state = workflowNodeStates[node.id] || 'pending';
+                card.className = 'workflow-node-card ' + state + (selectedWorkflowNode === node.id ? ' selected' : '');
+                var elapsed = card.querySelector('.workflow-node-elapsed');
+                var runtime = workflowRuntime[node.id] || {};
+                elapsed.textContent = formatWorkflowElapsed(runtime.elapsed_ms, state);
+            });
+        }
+
+        function formatWorkflowElapsed(value, state) {
+            if (state === 'active') return '运行中';
+            if (state === 'skipped') return '未走此分支';
+            if (state === 'failed') return value == null ? '需修复' : formatDuration(value);
+            if (state !== 'completed') return '等待';
+            return value == null ? '完成' : formatDuration(value);
+        }
+
+        function formatDuration(milliseconds) {
+            if (milliseconds < 1000) return milliseconds + 'ms';
+            return (milliseconds / 1000).toFixed(milliseconds < 10000 ? 1 : 0) + 's';
+        }
+
+        function updateWorkflowSummary(latestText) {
+            if (!workflowDefinition) return;
+            var completed = 0;
+            var activeLabels = [];
+            (workflowDefinition.nodes || []).forEach(function(node) {
+                if (workflowNodeStates[node.id] === 'completed') completed += 1;
+                if (workflowNodeStates[node.id] === 'active') activeLabels.push(node.label);
+            });
+            var summary = activeLabels.length > 0
+                ? '运行中：' + activeLabels.join('、')
+                : (latestText || '等待任务开始');
+            document.getElementById('workflowSummary').textContent = summary + ' · 已完成 ' + completed + ' 个节点';
+        }
+
+        function selectWorkflowNode(nodeId) {
+            if (!workflowDefinition) return;
+            var node = (workflowDefinition.nodes || []).find(function(item) { return item.id === nodeId; });
+            if (!node) return;
+            selectedWorkflowNode = nodeId;
+            updateWorkflowNodes();
+            var runtime = workflowRuntime[nodeId];
+            var detail = document.getElementById('workflowDetail');
+            detail.innerHTML = '';
+
+            var kind = document.createElement('span');
+            kind.className = 'workflow-detail-kind';
+            kind.textContent = node.kind;
+            var label = document.createElement('strong');
+            label.textContent = node.label;
+            var description = document.createElement('span');
+            description.textContent = runtime && runtime.text
+                ? runtime.text
+                : node.description;
+            detail.appendChild(kind);
+            detail.appendChild(label);
+            detail.appendChild(description);
+        }
+
+        function scrollWorkflowNodeIntoView(nodeId) {
+            var node = workflowDefinition && (workflowDefinition.nodes || []).find(function(item) { return item.id === nodeId; });
+            var viewport = document.getElementById('workflowViewport');
+            if (!node || !viewport) return;
+            viewport.scrollTo({
+                left: Math.max(0, node.x - viewport.clientWidth / 2),
+                top: Math.max(0, node.y - 72),
+                behavior: 'smooth'
+            });
+        }
+
+        function toggleWorkflowPanel() {
+            var panel = document.getElementById('workflowPanel');
+            var collapsed = panel.classList.toggle('collapsed');
+            document.getElementById('workflowToggle').textContent = collapsed ? '显示流程' : '收起';
+            if (!collapsed) requestAnimationFrame(drawWorkflowEdges);
+        }
+
+        function toggleWorkflowExpand() {
+            var panel = document.getElementById('workflowPanel');
+            panel.classList.remove('collapsed');
+            var expanded = panel.classList.toggle('expanded');
+            document.getElementById('workflowExpand').textContent = expanded ? '退出展开' : '展开画布';
+            document.getElementById('workflowToggle').textContent = '收起';
+            requestAnimationFrame(drawWorkflowEdges);
+        }
+
+        function drawWorkflowEdges() {
+            if (!workflowDefinition) return;
+            var canvas = document.getElementById('workflowEdges');
+            var size = workflowDefinition.canvas || { width: 900, height: 800 };
+            var ratio = window.devicePixelRatio || 1;
+            canvas.width = size.width * ratio;
+            canvas.height = size.height * ratio;
+            canvas.style.width = size.width + 'px';
+            canvas.style.height = size.height + 'px';
+            var context = canvas.getContext('2d');
+            context.scale(ratio, ratio);
+            context.clearRect(0, 0, size.width, size.height);
+
+            (workflowDefinition.edges || []).forEach(function(edge) {
+                drawWorkflowEdge(context, edge);
+            });
+        }
+
+        function drawWorkflowEdge(context, edge) {
+            var source = workflowDefinition.nodes.find(function(node) { return node.id === edge.source; });
+            var target = workflowDefinition.nodes.find(function(node) { return node.id === edge.target; });
+            if (!source || !target) return;
+
+            var nodeWidth = 230;
+            var nodeHeight = 78;
+            var start = { x: source.x, y: source.y + nodeHeight };
+            var end = { x: target.x, y: target.y };
+            var controlOne = { x: start.x, y: start.y + Math.max(26, (end.y - start.y) * 0.45) };
+            var controlTwo = { x: end.x, y: end.y - Math.max(26, (end.y - start.y) * 0.45) };
+
+            if (Math.abs(source.y - target.y) < 10) {
+                var direction = target.x > source.x ? 1 : -1;
+                start = { x: source.x + direction * nodeWidth / 2, y: source.y + nodeHeight / 2 };
+                end = { x: target.x - direction * nodeWidth / 2, y: target.y + nodeHeight / 2 };
+                var arc = edge.id === 'repair-review' ? 72 : -72;
+                controlOne = { x: start.x + direction * 90, y: start.y + arc };
+                controlTwo = { x: end.x - direction * 90, y: end.y + arc };
+            } else if (end.y < start.y) {
+                start = { x: source.x - nodeWidth / 2, y: source.y + nodeHeight / 2 };
+                end = { x: target.x + nodeWidth / 2, y: target.y + nodeHeight / 2 };
+                controlOne = { x: start.x - 120, y: start.y };
+                controlTwo = { x: end.x + 120, y: end.y };
+            }
+
+            var state = workflowEdgeStates[edge.id] || 'pending';
+            var color = '#315077';
+            if (state === 'active') color = '#64ffda';
+            if (state === 'completed') color = '#2cc7a1';
+            if (state === 'skipped') color = '#263552';
+            context.save();
+            context.strokeStyle = color;
+            context.lineWidth = state === 'active' ? 2.4 : 1.5;
+            context.setLineDash(state === 'pending' || state === 'skipped' ? [5, 5] : []);
+            context.beginPath();
+            context.moveTo(start.x, start.y);
+            context.bezierCurveTo(controlOne.x, controlOne.y, controlTwo.x, controlTwo.y, end.x, end.y);
+            context.stroke();
+            drawWorkflowArrow(context, end, controlTwo, color);
+            drawWorkflowEdgeLabel(context, edge.label, start, controlOne, controlTwo, end, color);
+            context.restore();
+        }
+
+        function drawWorkflowArrow(context, end, control, color) {
+            var angle = Math.atan2(end.y - control.y, end.x - control.x);
+            var length = 7;
+            context.fillStyle = color;
+            context.beginPath();
+            context.moveTo(end.x, end.y);
+            context.lineTo(end.x - length * Math.cos(angle - Math.PI / 6), end.y - length * Math.sin(angle - Math.PI / 6));
+            context.lineTo(end.x - length * Math.cos(angle + Math.PI / 6), end.y - length * Math.sin(angle + Math.PI / 6));
+            context.closePath();
+            context.fill();
+        }
+
+        function drawWorkflowEdgeLabel(context, label, start, controlOne, controlTwo, end, color) {
+            var x = cubicPoint(start.x, controlOne.x, controlTwo.x, end.x, 0.5);
+            var y = cubicPoint(start.y, controlOne.y, controlTwo.y, end.y, 0.5);
+            context.font = '10px Segoe UI, Microsoft YaHei, sans-serif';
+            var width = context.measureText(label).width + 10;
+            context.fillStyle = '#1a1a2e';
+            context.fillRect(x - width / 2, y - 8, width, 15);
+            context.fillStyle = color;
+            context.textAlign = 'center';
+            context.textBaseline = 'middle';
+            context.fillText(label, x, y);
+        }
+
+        function cubicPoint(start, controlOne, controlTwo, end, t) {
+            var inverse = 1 - t;
+            return inverse * inverse * inverse * start
+                + 3 * inverse * inverse * t * controlOne
+                + 3 * inverse * t * t * controlTwo
+                + t * t * t * end;
+        }
+
+        function markWorkflowRunFailed(message) {
+            if (!workflowDefinition) return;
+            var activeNode = Object.keys(workflowNodeStates).find(function(nodeId) {
+                return workflowNodeStates[nodeId] === 'active';
+            });
+            if (activeNode) {
+                workflowNodeStates[activeNode] = 'failed';
+                workflowRuntime[activeNode] = { text: message || '执行失败' };
+                updateWorkflowNodes();
+                selectWorkflowNode(activeNode);
+                updateWorkflowSummary(message || '执行失败');
+            }
+        }
+
+        window.addEventListener('resize', function() {
+            requestAnimationFrame(drawWorkflowEdges);
+        });
 
         // ============================================================
         // 侧边栏选项卡切换
@@ -25,7 +402,7 @@
         // ============================================================
         async function createSession() {
             try {
-                var resp = await axios.post(API_BASE + '/create_session');
+                var resp = await httpClient.post(API_BASE + '/create_session');
                 sessionId = resp.data.session_id;
                 console.log('会话已创建:', sessionId);
             } catch (e) {
@@ -50,10 +427,11 @@
                 '<div class="welcome-icon">🗑</div>' +
                 '<div class="welcome-text">会话已清空，有什么需要帮助的吗？</div>' +
                 '</div>';
+            resetWorkflowGraph();
 
             if (sessionId) {
                 try {
-                    await axios.post(API_BASE + '/clear_session', { session_id: sessionId });
+                    await httpClient.post(API_BASE + '/clear_session', { session_id: sessionId });
                 } catch (e) {
                     console.error('清空会话失败:', e);
                 }
@@ -84,9 +462,10 @@
             if (messages.length === 0) return false;
 
             try {
-                var resp = await axios.post(API_BASE + '/save_conversation', {
+                var resp = await httpClient.post(API_BASE + '/save_conversation', {
                     session_id: sessionId,
-                    messages: messages
+                    messages: messages,
+                    manual: true
                 });
                 if (resp.data.success) {
                     console.log('[Memory] 对话已保存');
@@ -258,9 +637,7 @@
                 formData.append('file', file);
 
                 try {
-                    var resp = await axios.post(API_BASE + '/upload_file', formData, {
-                        headers: { 'Content-Type': 'multipart/form-data' }
-                    });
+                    var resp = await httpClient.post(API_BASE + '/upload_file', formData);
                     if (resp.data.success) {
                         paths.push(resp.data.file_path);
                     }
@@ -296,6 +673,7 @@
             // 显示用户消息
             addMessage('user', message);
             input.value = '';
+            resetWorkflowGraph();
             setLoading(true);
 
             // 使用流式请求
@@ -313,6 +691,7 @@
             var responseDiv = null;   // 回复消息容器
             var responseText = '';    // 累积的回复文本
             var currentTool = null;   // 当前正在执行的工具
+            var reportUrl = '';       // 审计报告下载地址
 
             try {
                 var response = await fetch(API_BASE + '/chat/stream', {
@@ -350,17 +729,22 @@
                                 var data = JSON.parse(line.slice(6));
                                 switch (data.type) {
                                     case 'status':
-                                        if (data.content === 'thinking') {
-                                            showToolStatus('Agent 正在思考...');
+                                        if (data.content === 'workflow_progress') {
+                                            applyWorkflowEvent(data);
+                                            showToolStatus(data.text || '流程状态已更新');
+                                        } else if (data.content === 'thinking') {
+                                            showToolStatus('正在理解您的请求...');
                                         } else if (data.content === 'tool_call') {
-                                            currentTool = data.tool;
-                                            showToolStatus('正在调用工具: ' + data.tool + ' ...');
+                                            currentTool = true;
+                                            showToolStatus('正在处理当前步骤...');
                                         } else if (data.content === 'tool_done') {
                                             currentTool = null;
-                                            showToolStatus('工具 ' + data.tool + ' 执行完成，继续思考...');
+                                            showToolStatus('当前步骤已完成，正在继续审查...');
                                         } else if (data.content === 'skill_triggered') {
                                             showToolStatus('已触发技能: ' + (data.skill || ''));
                                             setTimeout(hideToolStatus, 2000);
+                                        } else if (data.text) {
+                                            showToolStatus(data.text);
                                         }
                                         break;
 
@@ -371,6 +755,7 @@
                                         }
                                         hideToolStatus();
                                         responseText += data.content;
+                                        if (data.report_url) reportUrl = data.report_url;
                                         responseDiv.querySelector('.message-content').innerHTML = renderMarkdown(responseText);
                                         scrollToBottom();
                                         break;
@@ -378,13 +763,19 @@
                                     case 'error':
                                         removeLoading();
                                         hideToolStatus();
+                                        markWorkflowRunFailed(data.content);
                                         addMessage('assistant', '错误: ' + data.content, true);
                                         break;
 
                                     case 'done':
+                                        if (reportUrl && responseText.indexOf(reportUrl) === -1) {
+                                            responseText += '\n\n[⬇ 下载 Markdown 审计报告](' + reportUrl + ')';
+                                        }
                                         if (!responseDiv && responseText) {
                                             removeLoading();
                                             responseDiv = createAssistantMessageDiv();
+                                        }
+                                        if (responseDiv) {
                                             responseDiv.querySelector('.message-content').innerHTML = renderMarkdown(responseText);
                                         }
                                         hideToolStatus();
@@ -406,6 +797,7 @@
                 removeLoading();
                 hideToolStatus();
                 var errMsg = e.message || '抱歉，发生了未知错误';
+                markWorkflowRunFailed(errMsg);
                 addMessage('assistant', errMsg, true);
             }
 
@@ -520,27 +912,29 @@
         // 侧边栏数据加载
         // ============================================================
 
-        /** 加载工具列表 */
+        /** 加载审查能力列表 */
         async function loadTools() {
             var container = document.getElementById('tools-list');
             try {
-                var resp = await axios.get(API_BASE + '/tools');
+                var resp = await httpClient.get(API_BASE + '/tools');
                 var tools = resp.data.tools || [];
 
                 if (tools.length === 0) {
                     container.innerHTML = '<div class="empty-state">' +
-                        '<div class="icon">🔧</div>' +
-                        '<div class="text">暂无已注册的工具<br>请在 <code>agents/tools.py</code> 中添加</div>' +
+                        '<div class="icon">🔍</div>' +
+                        '<div class="text">审查能力状态暂不可用</div>' +
                         '</div>';
                     return;
                 }
 
                 var html = '';
                 tools.forEach(function(t) {
+                    var badgeClass = t.enabled ? 'enabled' : 'disabled';
+                    var badgeText = t.enabled ? '已就绪' : '未就绪';
                     html += '<div class="panel-card">' +
-                        '<div class="card-name">' + escapeHtml(t.name) + '</div>' +
+                        '<div class="card-name">' + escapeHtml(t.display_name) +
+                        ' <span class="status-badge ' + badgeClass + '">' + badgeText + '</span></div>' +
                         '<div class="card-desc">' + escapeHtml(t.description) + '</div>' +
-                        '<div class="card-meta">参数: ' + escapeHtml(JSON.stringify(t.args_schema).substring(0, 100)) + '...</div>' +
                         '</div>';
                 });
                 container.innerHTML = html;
@@ -549,22 +943,17 @@
             }
         }
 
-        /** 加载 MCP 服务列表 */
+        /** 加载外部数据服务状态 */
         async function loadMcpServices() {
             var container = document.getElementById('mcp-list');
             try {
-                var resp = await axios.get(API_BASE + '/mcp_services');
+                var resp = await httpClient.get(API_BASE + '/mcp_services');
                 var services = resp.data.mcp_services || [];
 
                 if (services.length === 0) {
-                    // 显示占位示例，提示用户在何处添加 MCP 服务
                     container.innerHTML =
                         '<div class="placeholder-hint">' +
-                        '<p>暂无 MCP 服务配置</p>' +
-                        '<p style="margin-top:8px;">请在 <code>agents/mcp_services.py</code><br>的 <code>MCP_SERVICES</code> 列表中<br>添加你的 MCP 服务</p>' +
-                        '</div>' +
-                        '<div style="margin-top:12px;">' +
-                        renderMcpExample() +
+                        '<p>数据服务状态暂不可用</p>' +
                         '</div>';
                     return;
                 }
@@ -577,7 +966,6 @@
                         '<div class="card-name">' + escapeHtml(s.display_name || s.name) +
                         ' <span class="status-badge ' + badgeClass + '">' + badgeText + '</span></div>' +
                         '<div class="card-desc">' + escapeHtml(s.description || '无描述') + '</div>' +
-                        '<div class="card-meta">类型: ' + escapeHtml((s.config && s.config.type) || 'unknown') + '</div>' +
                         '</div>';
                 });
                 container.innerHTML = html;
@@ -586,48 +974,30 @@
             }
         }
 
-        /** 渲染 MCP 示例卡片（前端预留展示） */
-        function renderMcpExample() {
-            return '<div class="panel-card" style="opacity:0.6;">' +
-                '<div class="card-name">📁 文件系统 <span class="status-badge placeholder">示例</span></div>' +
-                '<div class="card-desc">读取和写入本地文件（MCP 服务示例）</div>' +
-                '<div class="card-meta">类型: stdio | 状态: 待配置</div>' +
-                '</div>' +
-                '<div class="panel-card" style="opacity:0.6;">' +
-                '<div class="card-name">🗄 PostgreSQL <span class="status-badge placeholder">示例</span></div>' +
-                '<div class="card-desc">查询 PostgreSQL 数据库（MCP 服务示例）</div>' +
-                '<div class="card-meta">类型: stdio | 状态: 待配置</div>' +
-                '</div>';
-        }
-
-        /** 加载 Skills 列表 */
+        /** 加载审查流程列表 */
         async function loadSkills() {
             var container = document.getElementById('skills-list');
             try {
-                var resp = await axios.get(API_BASE + '/skills');
+                var resp = await httpClient.get(API_BASE + '/skills');
                 var skills = resp.data.skills || [];
 
                 if (skills.length === 0) {
                     container.innerHTML =
                         '<div class="placeholder-hint">' +
-                        '<p>暂无 Skills 配置</p>' +
-                        '<p style="margin-top:8px;">请在 <code>agents/skills.py</code><br>的 <code>SKILLS</code> 列表中<br>添加你的 Skills</p>' +
-                        '</div>' +
-                        '<div style="margin-top:12px;">' +
-                        renderSkillsExample() +
+                        '<p>审查流程状态暂不可用</p>' +
                         '</div>';
                     return;
                 }
 
                 var html = '';
                 skills.forEach(function(s) {
-                    var badgeClass = s.enabled ? 'enabled' : 'disabled';
-                    var badgeText = s.enabled ? '已启用' : '已禁用';
+                    var badgeClass = s.status === 'workflow' ? 'placeholder' :
+                        (s.status === 'enabled' ? 'enabled' : 'disabled');
+                    var badgeText = s.status_text || '状态未知';
                     html += '<div class="panel-card">' +
                         '<div class="card-name">' + escapeHtml(s.display_name || s.name) +
                         ' <span class="status-badge ' + badgeClass + '">' + badgeText + '</span></div>' +
                         '<div class="card-desc">' + escapeHtml(s.description || '无描述') + '</div>' +
-                        '<div class="card-meta">触发词: ' + escapeHtml((s.trigger_keywords || []).join(', ') || '无') + '</div>' +
                         '</div>';
                 });
                 container.innerHTML = html;
@@ -636,25 +1006,11 @@
             }
         }
 
-        /** 渲染 Skills 示例卡片（前端预留展示） */
-        function renderSkillsExample() {
-            return '<div class="panel-card" style="opacity:0.6;">' +
-                '<div class="card-name">📝 代码审查 <span class="status-badge placeholder">示例</span></div>' +
-                '<div class="card-desc">对提供的代码进行审查，检查安全问题、代码风格和潜在 bug</div>' +
-                '<div class="card-meta">触发词: 审查, review, 检查代码 | 状态: 待配置</div>' +
-                '</div>' +
-                '<div class="panel-card" style="opacity:0.6;">' +
-                '<div class="card-name">📊 数据分析 <span class="status-badge placeholder">示例</span></div>' +
-                '<div class="card-desc">对上传的数据文件进行分析并生成可视化报告</div>' +
-                '<div class="card-meta">触发词: 分析数据, 数据报告 | 状态: 待配置</div>' +
-                '</div>';
-        }
-
         /** 加载知识库条目 */
         async function loadKnowledge() {
             var container = document.getElementById('knowledge-list');
             try {
-                var resp = await axios.get(API_BASE + '/knowledge');
+                var resp = await httpClient.get(API_BASE + '/knowledge');
                 var entries = resp.data.entries || [];
                 var rag = resp.data.rag || {};
 
@@ -663,7 +1019,7 @@
                     '<span>🔍 RAG: <span style="color:' + (rag.total_indexed > 0 ? '#64ffda' : '#ffc107') + ';">' +
                     (rag.total_indexed > 0 ? '已索引 ' + rag.total_indexed + ' 条' : rag.status || '未初始化') +
                     '</span></span>' +
-                    '<button onclick="reindexKnowledge()" style="padding:3px 8px;font-size:0.7rem;background:transparent;border:1px solid #0f3460;color:#8892b0;border-radius:4px;cursor:pointer;" title="重建向量索引">🔄 重建索引</button>' +
+                    '<button onclick="reindexKnowledge(event)" style="padding:3px 8px;font-size:0.7rem;background:transparent;border:1px solid #0f3460;color:#8892b0;border-radius:4px;cursor:pointer;" title="重建向量索引">🔄 重建索引</button>' +
                     '</div>';
 
                 if (entries.length === 0) {
@@ -705,12 +1061,12 @@
         }
 
         /** 重建 RAG 向量索引 */
-        async function reindexKnowledge() {
-            var btn = event.target;
+        async function reindexKnowledge(clickEvent) {
+            var btn = clickEvent.currentTarget;
             btn.disabled = true;
             btn.textContent = '⏳ 索引中...';
             try {
-                var resp = await axios.post(API_BASE + '/knowledge/reindex');
+                var resp = await httpClient.post(API_BASE + '/knowledge/reindex');
                 if (resp.data.success) {
                     showToolStatus('✅ 索引重建完成: 知识库 ' + resp.data.knowledge_count + ' 条, 记忆 ' + resp.data.memory_count + ' 条');
                     setTimeout(hideToolStatus, 3000);
@@ -734,29 +1090,20 @@
                 '</div>';
         }
 
-        /** 加载模型信息 */
+        /** 加载智能审查服务状态 */
         async function loadModelInfo() {
             var container = document.getElementById('model-info');
             try {
-                var resp = await axios.get(API_BASE + '/model_info');
+                var resp = await httpClient.get(API_BASE + '/model_info');
                 var info = resp.data;
 
+                var ready = info.service_status === 'ready';
                 container.innerHTML =
                     '<div class="panel-card">' +
-                    '<div class="card-name">当前模型</div>' +
-                    '<div class="card-desc" style="font-size:1rem;color:#e0e0e0;">' + escapeHtml(info.model_name) + '</div>' +
-                    '</div>' +
-                    '<div class="panel-card">' +
-                    '<div class="card-name">API 地址</div>' +
-                    '<div class="card-desc" style="font-size:0.8rem;">' + escapeHtml(info.base_url) + '</div>' +
-                    '</div>' +
-                    '<div class="panel-card">' +
-                    '<div class="card-name">参数配置</div>' +
-                    '<div class="card-desc">' +
-                    'Max Tokens: ' + info.max_tokens + '<br>' +
-                    'Temperature: ' + info.temperature + '<br>' +
-                    'Provider: ' + escapeHtml(info.provider) +
-                    '</div>' +
+                    '<div class="card-name">' + escapeHtml(info.role_name || '企业外勤审查员工') +
+                    ' <span class="status-badge ' + (ready ? 'enabled' : 'disabled') + '">' +
+                    (ready ? '运行正常' : '配置待完善') + '</span></div>' +
+                    '<div class="card-desc">' + escapeHtml(info.description || '智能审查服务状态暂不可用。') + '</div>' +
                     '</div>';
             } catch (e) {
                 container.innerHTML = '<div class="empty-state"><div class="text">加载失败: ' + escapeHtml(e.message) + '</div></div>';
@@ -774,6 +1121,53 @@
                 .replace(/'/g, '&#39;');
         }
 
+        /** 把标准 Markdown 表格块转换为安全 HTML。 */
+        function renderMarkdownTables(html) {
+            var lines = html.split('\n');
+            var output = [];
+            var index = 0;
+
+            function isTableRow(line) {
+                var trimmed = line.trim();
+                return trimmed.startsWith('|') && trimmed.endsWith('|');
+            }
+
+            function isSeparator(line) {
+                return /^\|(?:\s*:?-{3,}:?\s*\|)+$/.test(line.trim());
+            }
+
+            function cells(line) {
+                return line.trim().slice(1, -1).split('|').map(function(cell) {
+                    return cell.trim();
+                });
+            }
+
+            while (index < lines.length) {
+                if (index + 1 < lines.length && isTableRow(lines[index]) && isSeparator(lines[index + 1])) {
+                    var headers = cells(lines[index]);
+                    index += 2;
+                    var rows = [];
+                    while (index < lines.length && isTableRow(lines[index])) {
+                        rows.push(cells(lines[index]));
+                        index += 1;
+                    }
+                    var table = '<table><thead><tr>' + headers.map(function(header) {
+                        return '<th>' + header + '</th>';
+                    }).join('') + '</tr></thead><tbody>';
+                    rows.forEach(function(row) {
+                        table += '<tr>' + row.map(function(cell) {
+                            return '<td>' + cell + '</td>';
+                        }).join('') + '</tr>';
+                    });
+                    output.push(table + '</tbody></table>');
+                    continue;
+                }
+                output.push(lines[index]);
+                index += 1;
+            }
+            return output.join('\n');
+        }
+
         /** 简易 Markdown → HTML 转换（安全子集） */
         function renderMarkdown(text) {
             if (!text) return '';
@@ -786,8 +1180,17 @@
                 return '<pre><code>' + code + '</code></pre>';
             });
 
+            // 标准表格
+            html = renderMarkdownTables(html);
+
             // 行内代码 (`...`)
             html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+
+            // 只允许本站生成的报告下载链接
+            html = html.replace(
+                /\[([^\]]+)\]\((\/api\/reports\/[A-Za-z0-9._~%\/-]+\.md)\)/g,
+                '<a href="$2" download>$1</a>'
+            );
 
             // 标题
             html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
@@ -831,49 +1234,12 @@
             return html;
         }
 
-
-        // ============================================================
-        // 页面关闭时自动保存
-        // ============================================================
-        var hasUnsavedMessages = false;
-
-        // 监听消息变化，标记为未保存
-        var messagesObserver = new MutationObserver(function() {
-            var msgElements = document.getElementById('messages').querySelectorAll('.message');
-            if (msgElements.length > 0) {
-                hasUnsavedMessages = true;
-            }
-        });
-        messagesObserver.observe(document.getElementById('messages'), {
-            childList: true, subtree: true
-        });
-
-        // 页面关闭/刷新时尝试保存
-        window.addEventListener('beforeunload', function(e) {
-            if (!hasUnsavedMessages) return;
-
-            var messages = collectMessages();
-            if (messages.length === 0) return;
-
-            // 使用 sendBeacon 确保关闭期间请求能发出
-            var payload = JSON.stringify({
-                session_id: sessionId,
-                messages: messages
-            });
-            navigator.sendBeacon(API_BASE + '/save_conversation', new Blob([payload], {
-                type: 'application/json'
-            }));
-
-            // Chrome 需要设置 returnValue 才能触发确认对话框
-            // 由于 sendBeacon 是异步且可靠的，不阻塞用户离开
-            hasUnsavedMessages = false;
-        });
-
         // ============================================================
         // 初始化
         // ============================================================
         async function init() {
             await createSession();
+            await loadWorkflowGraph();
             loadTools();
             loadMcpServices();
             loadSkills();
@@ -887,27 +1253,6 @@
         // 外勤核验快捷操作
         // ============================================================
 
-        /** 保存对话按钮 */
-        async function saveConversation() {
-            var msgs = collectMessages();
-            if (msgs.length === 0) {
-                alert('当前对话为空，无需保存');
-                return;
-            }
-            try {
-                var resp = await axios.post(API_BASE + '/save_conversation', {
-                    session_id: sessionId,
-                    messages: msgs
-                });
-                if (resp.data.success) {
-                    showToolStatus('对话已保存到 memory.md');
-                    setTimeout(hideToolStatus, 2000);
-                }
-            } catch (e) {
-                alert('保存失败: ' + (e.message || '网络错误'));
-            }
-        }
-
         /** 一键外勤核验快捷入口 */
         function quickAudit() {
             var filePreview = document.getElementById('filePreview');
@@ -917,7 +1262,7 @@
             if (hasFiles) {
                 input.value = '审核这份外勤报告，执行全流程核验并生成审计报告';
             } else {
-                input.value = '请先上传外勤报告文件（.docx/.xlsx），然后我来审核';
+                input.value = '请先上传外勤报告文件（Word、Excel、PDF 或图片），然后我来审核';
             }
             input.focus();
 
