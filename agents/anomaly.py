@@ -26,9 +26,14 @@ def detect_history_anomalies(records: list[dict[str, Any]], regular_threshold: i
     anomalies = []
     for record in records:
         record_id = record.get("record_id", "unknown")
+        destination = str(record.get("destination", "")).strip()
+        if not destination:
+            # 目的地缺失时不存在可比较的历史地点，交给报告标记为未核验。
+            checks[record_id] = {"skipped": "missing_destination"}
+            continue
         check = analyze_historical_pattern(
             employee=str(record.get("employee_name", "")),
-            location=str(record.get("destination", "")),
+            location=destination,
             regular_threshold=regular_threshold,
         )
         checks[record_id] = check
@@ -108,6 +113,7 @@ def detect_complex_anomalies(
         return []
 
     valid_ids = {str(record.get("record_id")) for record in records}
+    records_by_id = {str(record.get("record_id")): record for record in records}
     verified_duration_ids = {
         str(record.get("record_id"))
         for record in records
@@ -128,6 +134,11 @@ def detect_complex_anomalies(
         if any(pattern in f"{description}{evidence}" for pattern in UNVERIFIED_CLAIM_PATTERNS):
             continue
         related = [str(value) for value in item.get("related_record_ids", []) if str(value) in valid_ids]
+        # 重复与字段矛盾必须给出可核对的关联记录，否则只是模型的孤立判断。
+        if anomaly_type in {"duplicate_trip", "cross_record_conflict"} and not related:
+            continue
+        if anomaly_type == "duplicate_trip" and not _same_trip_fields(records_by_id, record_id, related):
+            continue
         confidence = min(1.0, max(0.0, _number(item.get("confidence"))))
         if anomaly_type == "schedule_review" and record_id not in verified_duration_ids:
             confidence = min(confidence, 0.55)
@@ -317,6 +328,28 @@ def _extract_json_object(text: str) -> dict[str, Any]:
             return payload if isinstance(payload, dict) else {}
         except json.JSONDecodeError:
             return {}
+
+
+_DUPLICATE_KEY_FIELDS = ("employee_name", "trip_date", "origin", "destination")
+
+
+def _same_trip_fields(
+    records_by_id: dict[str, dict[str, Any]],
+    record_id: str,
+    related_ids: list[str],
+) -> bool:
+    """重复行程必须能在员工、日期、起止地点上逐字段对上。"""
+    primary = records_by_id.get(record_id)
+    if not primary:
+        return False
+    for related_id in related_ids:
+        other = records_by_id.get(related_id)
+        if not other:
+            return False
+        for field in _DUPLICATE_KEY_FIELDS:
+            if str(primary.get(field, "")).strip().lower() != str(other.get(field, "")).strip().lower():
+                return False
+    return True
 
 
 def _anomaly(

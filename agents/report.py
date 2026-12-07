@@ -81,11 +81,15 @@ def build_audit_report(findings: dict[str, Any]) -> str:
             if verified and comparison.get("status") in {"green", "yellow", "red"}
             else "未判定"
         )
-        history_text = (
-            f"{history.get('historical_visit_count', 0)}次 / 均值{_number(history.get('historical_mileage_avg')):.1f}km"
-            if history
-            else "无"
-        )
+        if history.get("skipped"):
+            history_text = "未核验"
+        elif history:
+            history_text = (
+                f"{history.get('historical_visit_count', 0)}次 / "
+                f"均值{_number(history.get('historical_mileage_avg')):.1f}km"
+            )
+        else:
+            history_text = "无"
         risk_text = {"red": "🔴", "yellow": "🟡", "green": "🟢"}[risk_by_record[record_id]]
         lines.append(
             "| {record_id} | {employee} | {date} {time} | {origin} → {destination} | {reported:.1f} | "

@@ -12,7 +12,7 @@ from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
 _PERSIST_DIR = os.path.join(_PROJECT_ROOT, "storage", "chromadb")
-_COLLECTION_NAME = "field_audit_knowledge_local_v1"
+_COLLECTION_NAME = "field_audit_knowledge_local_v2"
 
 
 class LocalHashEmbeddingFunction(EmbeddingFunction[Documents]):
@@ -146,6 +146,7 @@ class KnowledgeRAG:
 
         documents, ids, metadatas = [], [], []
         new_count = 0
+        batch_ids = set()
 
         for entry in entries:
             title = entry.get('title', 'Untitled')
@@ -153,11 +154,14 @@ class KnowledgeRAG:
             if not text.strip():
                 continue
 
-            doc_id = f"{source_type}_{self._slug(title)}"
+            # 标题可能重复，加上正文哈希保证同源文件内每条记录都有唯一 ID。
+            content_hash = hashlib.blake2b(text.encode('utf-8'), digest_size=4).hexdigest()
+            doc_id = f"{source_type}_{self._slug(title)}_{content_hash}"
 
-            if doc_id in existing_ids:
-                continue  # 已索引，跳过
+            if doc_id in existing_ids or doc_id in batch_ids:
+                continue  # 已索引或本批重复，跳过
 
+            batch_ids.add(doc_id)
             documents.append(text)
             ids.append(doc_id)
             metadatas.append({
@@ -169,12 +173,22 @@ class KnowledgeRAG:
             })
             new_count += 1
 
-        if documents:
-            try:
-                self.collection.add(documents=documents, ids=ids, metadatas=metadatas)
-            except Exception as e:
-                print(f"[RAG] 索引 {filename} 失败: {e}")
-                return 0
+        if not documents:
+            return 0
+
+        try:
+            self.collection.add(documents=documents, ids=ids, metadatas=metadatas)
+        except Exception as e:
+            # 批量写入失败时逐条重试，单条 ID 冲突不再拖垮整个来源文件。
+            print(f"[RAG] 索引 {filename} 批量写入失败，改为逐条写入: {e}")
+            written = 0
+            for document, doc_id, metadata in zip(documents, ids, metadatas):
+                try:
+                    self.collection.add(documents=[document], ids=[doc_id], metadatas=[metadata])
+                    written += 1
+                except Exception as item_error:
+                    print(f"[RAG] 跳过条目 {doc_id}: {item_error}")
+            return written
 
         return new_count
 

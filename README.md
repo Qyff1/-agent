@@ -1,37 +1,94 @@
-# 企业差旅费用智能审计Agent
-
-> 🚀 基于 LangGraph + MCP 的企业级差旅审计系统，集成多工具调度、MCP 服务、RAG 知识库和外勤行程核验等能力
+# 企业差旅费用智能审计 Agent (Enterprise Field Inspection Agent)
 
 <p align="center">
-  <a href="#功能特性">功能特性</a> •
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/LangGraph-DAG%20%2B%20Reflection-1C3C3C" alt="LangGraph" />
+  <img src="https://img.shields.io/badge/Flask-SSE%20Streaming-000000?logo=flask&logoColor=white" alt="Flask" />
+  <img src="https://img.shields.io/badge/MCP-Amap%20Geo%20Service-009688" alt="MCP" />
+  <img src="https://img.shields.io/badge/Tests-56%20Passing-2EA44F" alt="Tests 56 Passing" />
+  <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+</p>
+
+> 面向企业外勤台账、出差报表与行程文档的智能核验 Agent 系统：集成本地多模态文档解析、高德地理算力（REST + MCP 降级）、LangGraph 显式状态有向无环图（DAG）、ChromaDB 离线 RAG 与反思自修复闭环，支持 SSE 流式输出与前端实时流程画布可视化。
+
+<p align="center">
+  <a href="#界面预览">界面预览</a> •
+  <a href="#系统架构与执行链路">系统架构</a> •
+  <a href="#核心工程亮点">工程亮点</a> •
   <a href="#技术栈">技术栈</a> •
   <a href="#快速开始">快速开始</a> •
-  <a href="#外勤核验流程">外勤核验流程</a> •
-  <a href="#API文档">API 文档</a>
+  <a href="#自动化测试">自动化测试</a> •
+  <a href="#api-文档">API 文档</a>
 </p>
 
 ---
 
-## ✨ 功能特性
+## 🖥️ 界面预览
 
-### 核心能力
-- **🔍 多工具调度**: 集成网页搜索、高德地图（地理编码 + 路线规划）、文件读写等 12 个工具
-- **📋 外勤行程核验**: 四阶段审计流水线（文档解析 → 地理校验 → 异常检测 → 报告生成）
-- **🔗 MCP 协议**: 通过 Model Context Protocol 连接高德地图 MCP 服务
-- **📚 RAG 知识库**: 基于 ChromaDB 与本地哈希向量的离线检索，不消耗外部 embedding 额度
-- **⚡ Skills 技能系统**: 可扩展的 Markdown 技能定义，按需触发
-- **💬 流式对话**: SSE (Server-Sent Events) 实时推送 Agent 思考与工具调用过程
-- **实时流程画布**: 真实展示路由、LangGraph 并行分支、反思修复与交付节点，包含当前步骤和实际耗时
+系统内置 **控制面板 + 实时工作流画布（Live Workflow Canvas）**，可实时展示请求路由、LangGraph 并行异常检测分支、反思修复节点与真实步骤耗时：
 
-### 外勤核验特色
-- **上下文语义路由**: 结合最近对话判断完整审查、结果解释、文档问答、普通咨询或先澄清；疑问句不会被当作执行授权
-- **审查结果智能解读**: 围绕已有报告解释风险原因、证据和处置建议，不重复执行解析、地图与报告生成
-- **自动化解析**: 支持 Word/Excel/CSV/Text 多种格式的外勤报告
-- **地理编码**: 本地 LRU → 高德 REST → 高德 MCP 的可追溯降级链
-- **里程校验**: 申报里程与真实路线自动比对
-- **异常检测**: 历史、确定性规则、LLM 批量复核三路并行并去重融合
-- **历史分析**: 基于员工历史出行模式的智能判断
-- **专业报告**: 确定性报告生成，并通过反思节点复核/修复后落盘
+![企业外勤核验智能Agent界面与实时流程画布](design-qa-implementation.png)
+
+---
+
+## 🏗️ 系统架构与执行链路
+
+系统采用 **上下文语义路由 + LangGraph 显式状态工作流（DAG）** 双层架构，将“对话问答/结果解释”与“高成本核验流水线”严格解耦：
+
+```mermaid
+flowchart TD
+    U["用户输入 / 上传文档 (Word / Excel / CSV / PDF / 图片 / PPTX)"] --> R["上下文语义路由 (agents/router.py)"]
+    R -->|"普通咨询"| CHAT["LLM 直接对话"]
+    R -->|"已有报告追问"| QA["审查结果解读 (audit_qa.py)"]
+    R -->|"摘要 / 翻译问答"| DOC["文档问答服务 (document_qa.py)"]
+    R -->|"意图模糊 / 疑问句 / 否定指令"| CLARIFY["安全澄清确认 (不误触发审查)"]
+    R -->|"明确授权审查 + 有效文档"| P1["1. 解析并规范化文档 (parse_document)"]
+
+    P1 -->|"无有效记录"| END_FAIL["终止并返回业务提示"]
+    P1 -->|"提取结构化行程"| P2["2. 高德地理与里程核验 (8线程并行 · LRU -> REST -> MCP)"]
+
+    P2 --> B1["3a. 历史出行模式检测"]
+    P2 --> B2["3b. 确定性规则引擎检测"]
+    P2 --> B3["3c. LLM 批量复核检测"]
+
+    B1 --> M["4. 异常去重融合 (merge_anomalies)"]
+    B2 --> M
+    B3 --> M
+
+    M --> REP["5. 确定性生成审计报告 (report_generation)"]
+    REP --> REV["6. 反思复核证据与覆盖率 (review_report)"]
+    REV -->|"发现覆盖缺失或越界"| REPAIR["确定性修复报告 (repair_report)"]
+    REPAIR --> REV
+    REV -->|"复核通过"| OUT["落盘报告 & SSE 交付前端"]
+```
+
+---
+
+## ✨ 核心工程亮点
+
+### 1. 上下文语义路由与执行安全门禁 (`agents/router.py`, `agents/output_safety.py`)
+- **防误执行机制**：结合最近对话上下文识别完整审查、结果解释、文档问答、普通咨询与澄清模式；包含执行词的疑问句（如“是否需要重新审查？”）、否定指令（“先不要审查”）以及意图模型不可用时，均安全降级为 `clarify`，绝不擅自触发审查任务。
+- **追问不重跑**：针对已生成报告的原因追问自动路由至 `audit_qa`，直接依据既有报告与证据链路回答，不重复消耗解析与地图配额。
+- **信息安全脱敏**：公共能力接口与回复过滤层自动隐藏内部 `@tool` 函数名、参数结构及服务器绝对路径。
+
+### 2. 多模态文档解析与容错回退 (`agents/document_parser.py`, `agents/trip_document_parser.py`)
+- 统一支持 **Word (`.docx`)、Excel (`.xlsx`)、CSV、PDF、图片、PPTX、JSON、TXT**。
+- **空文字层智能回退**：带文字层 PDF 直接提取，扫描件/空白文字层 PDF 与图片自动转入 `RapidOCR`；非标准表格结构自动保留文本预览并触发 LLM JSON 回退提取。
+
+### 3. 三级可追溯地理降级链与证据门禁 (`agents/geo.py`, `agents/evidence.py`)
+- **可追溯降级链**：地理编码按 **`本地 LRU 缓存 → 高德 REST（含 QPS 限流单次重试） → 高德 MCP`** 顺序执行，兼顾响应速度与高可用性。
+- **严防幻觉推断**：未成功取得高德路线证据的记录显式标记为 `unverified`，严禁推算偏差百分比；结论持久化前经证据门禁校验，含未核验地理依据的异常禁止写入长期记忆。
+
+### 4. 三路并行异常检测与反思自修复闭环 (`agents/audit_workflow.py`, `agents/anomaly.py`, `agents/report.py`)
+- **三路并行检测**：
+  - `history_anomaly_detection`：基于员工历史出行的常访地点（`>= 3` 次）与历史均值统计。
+  - `deterministic_anomaly_detection`：里程偏差三级阈值（`<=5%` 绿色、`5%-15%` 黄色、`>15%` 红色）、跨行程时间冲突（间隔 `< 30` 分钟）与单日超长里程检测。
+  - `llm_anomaly_detection`：模型批量复核复杂语义异常，并校验未验证结论不得带入报告。
+- **反思复核（Reflection Loop）**：`review_report` 节点校验每条记录的覆盖完整性与证据边界，不通过时进入 `repair_report` 确定性重建并再次复核。
+
+### 5. 零成本离线 RAG 与模块化扩展 (`agents/rag.py`, `agents/skills.py`, `agents/tools.py`)
+- **离线向量检索**：基于 `ChromaDB + 本地哈希向量` 实现规则知识库（`data/knowledge.md`）与对话记忆检索，无需调用第三方 Embedding API。
+- **解耦工具与技能**：内置 **12 个专用 `@tool` 工具**与 **7 个 Markdown Skill**（支持热更新与链路编排），覆盖外勤解析、高德 MCP/REST、RAG 检索、批注输出全链路。
 
 ---
 
@@ -39,13 +96,13 @@
 
 | 分类 | 技术 | 说明 |
 |------|------|------|
-| Web 框架 | Flask + Flask-CORS | 轻量级后端服务 |
-| LLM | MiniMax | 复用 `ai-logistics-agent-demo` 的 OpenAI 兼容配置 |
-| Agent 框架 | LangChain + LangGraph | 智能体编排与状态管理 |
-| 向量数据库 | ChromaDB + 本地哈希向量 | 离线 RAG 检索，不调用第三方 embedding API |
-| MCP 协议 | langchain-mcp-adapters | 高德地图服务集成 |
-| 文档解析 | python-docx + openpyxl + PyMuPDF + RapidOCR | Word、Excel、PDF、图片、PPT 与文本报告处理 |
-| 前端 | 原生 HTML/CSS/JS | 简洁的流式交互界面 |
+| Web 后端 | Flask + Flask-CORS | 轻量级服务与 SSE (Server-Sent Events) 流式推送 |
+| 前端交互 | 原生 HTML / CSS / JS | 流式对话交互 + LangGraph 实时流程画布 |
+| Agent 编排 | LangChain + LangGraph | 显式状态 DAG、并行分支、反思修复闭环 |
+| 大模型接入 | DeepSeek / MiniMax | OpenAI 兼容接口（默认 `deepseek-chat`）或 MiniMax |
+| 向量检索 | ChromaDB + 本地哈希向量 | 离线 RAG 检索，零外部 Embedding 额度消耗 |
+| MCP 协议 | `langchain-mcp-adapters` | 高德地图地理编码与路线规划 MCP 服务集成 |
+| 文档解析 | `python-docx` / `openpyxl` / `PyMuPDF` / `RapidOCR` | Word、Excel、PDF、扫描件图片、PPTX 统一解析 |
 
 ---
 
@@ -60,12 +117,12 @@
 
 ```bash
 # 1. 克隆项目
-git clone <your-repo-url>
+git clone https://github.com/Qyff1/Enterprise-Field-Inspection-Agent.git
 cd Enterprise-Field-Inspection-Agent
 
 # 2. 配置环境变量
 cp .env.example .env
-# 默认从 D:\ai-logistics-agent-demo\.env 读取 MiniMax 配置
+# 默认使用 DeepSeek（OpenAI 兼容接口），填入 API_KEY 与 AMAP_API_KEY 即可
 
 # 3. 初始化对话记忆（可选，使用示例数据）
 cp data/memory.example.md data/memory.md
@@ -87,24 +144,30 @@ python app.py
 
 | 配置 | 必填 | 说明 | 获取地址 |
 |------|------|------|----------|
-| `MODEL_ENV_FILE` | ✅ 是 | MiniMax 共享配置文件路径 | 本地配置 |
-| `MINIMAX_API_KEY` | 条件必填 | 共享文件未提供时直接配置 | [MiniMax 开放平台](https://platform.minimaxi.com/) |
+| `MODEL_PROVIDER` | ✅ 是 | `openai-compatible`（默认）或 `minimax` | 本地配置 |
+| `API_KEY` | ✅ 是 | DeepSeek API Key | [DeepSeek 开放平台](https://platform.deepseek.com/) |
+| `BASE_URL` | ✅ 是 | `https://api.deepseek.com` | 本地配置 |
+| `MODEL_NAME` | ✅ 是 | `deepseek-chat` | 本地配置 |
 | `AMAP_API_KEY` | ✅ 是 | 高德地图 API | [高德开放平台](https://lbs.amap.com/) |
 | `BOCHA_API_KEY` | ❌ 否 | Bocha 网页搜索 API | [Bocha API](https://api.bochaai.com/) |
 
 > **说明**：
-> - MiniMax 配置：对话与智能核验必需，默认复用 `D:\ai-logistics-agent-demo\.env`
-> - `AMAP_API_KEY`：外勤核验核心功能必需（地理编码、路线规划、里程校验）
-> - `BOCHA_API_KEY`：仅用于网络搜索，本地知识库优先
-> - RAG embedding 完全在本地计算，无需配置任何 embedding API Key
+> - `MODEL_PROVIDER` 非 `minimax` 时读取 `API_KEY/BASE_URL/MODEL_NAME`，可切换任意 OpenAI 兼容服务。
+> - `MODEL_ENV_FILE` 为可选共享配置文件路径，当前项目 `.env` 同名变量优先。
+> - RAG Embedding 完全在本地计算，无需配置任何 Embedding API Key。
 
-### 配置示例
+<details>
+<summary>查看 .env 配置示例</summary>
+
 ```env
-# MiniMax 共享配置 - 必填
-MODEL_ENV_FILE=D:\ai-logistics-agent-demo\.env
-MODEL_PROVIDER=minimax
-MAX_TOKENS=2048
-TIMEOUT=120
+# DeepSeek 模型配置 - 必填
+MODEL_PROVIDER=openai-compatible
+MODEL_ENV_FILE=
+API_KEY=sk-your-deepseek-api-key-here
+BASE_URL=https://api.deepseek.com
+MODEL_NAME=deepseek-chat
+MAX_TOKENS=4096
+TIMEOUT=60
 TEMPERATURE=0
 
 # Bocha Web Search API - 可选
@@ -114,97 +177,57 @@ BOCHA_API_KEY=sk-your-bocha-api-key-here
 AMAP_API_KEY=your-amap-api-key-here
 ```
 
+</details>
+
 ---
 
-## 📋 外勤核验流程
+## 🧪 自动化测试
 
-### 四阶段审计流水线与反思闭环
+项目内置 **56 项 `unittest` 自动化测试**，覆盖工作流路由、降级门禁、三路异常融合、反思自修复、多格式解析（含 OCR 回退）及输出脱敏安全校验：
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  1. 文档解析                                             │
-│     - 解析 Word/Excel/CSV/Text 文档                      │
-│     - 提取结构化行程记录（员工、日期、路线、里程等）    │
-└────────────────────┬────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────┐
-│  2. 地理校验                                             │
-│     - 地址标准化（高德地图 API）                          │
-│     - 坐标转换与经纬度计算                                │
-│     - 规划路线并获取真实里程                              │
-└────────────────────┬────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────┐
-│  3. 异常检测                                             │
-│     - 里程偏差分析（绿色/黄色/红色阈值）                  │
-│     - 时间冲突检测（同一天重叠行程）                      │
-│     - 历史模式对比（常规地点判定）                        │
-└────────────────────┬────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────┐
-│  4. 报告生成                                             │
-│     - 结构化审计报告                                      │
-│     - 风险等级评定                                        │
-│     - 详细异常说明与建议                                  │
-└────────────────────┬────────────────────────────────────┘
-                     │
-                     ▼
-┌─────────────────────────────────────────────────────────┐
-│  5. 反思复核                                             │
-│     - 记录覆盖与证据边界检查                              │
-│     - 失败时确定性重建报告并再次复核                      │
-└─────────────────────────────────────────────────────────┘
+```bash
+python -m unittest discover -s tests -v
 ```
 
-### 企业规则配置
+| 测试文件 | 覆盖范围 |
+|---|---|
+| `tests/test_audit_workflow.py` | 语义路由授权与安全降级、地理 REST/MCP 降级与限流重试、三路并行 SSE 事件、反思修复闭环 |
+| `tests/test_core.py` | 历史统计精确匹配、本地哈希 RAG 检索、MiniMax/通用密钥隔离、未核验结论持久化门禁 |
+| `tests/test_document_parser.py` | PDF 文字层 vs OCR 回退、损坏 Word 安全报错、GB18030 CSV、多 Sheet Excel、PPTX/JSON 解析 |
+| `tests/test_output_safety.py` | 工具调用标记脱敏、服务器绝对路径替换、正常代码块保留 |
 
-项目内置了通用的企业外勤核验规则（`data/knowledge.md`），包括：
-
-- 里程偏差阈值（绿色≤5%、黄色5%-15%、红色>15%）
-- 时间冲突判定（间隔<30分钟）
-- 常规地点判定（≥3次历史访问）
-- 常用城市间里程参考
-
-企业可根据自身需求修改 `data/knowledge.md` 自定义规则。
+实测结果：`Ran 56 tests in ~3.0s — OK`；单次 30 条混合外勤行程报表端到端核验可在 30 秒内完成并输出分级风险与证据链报告。
 
 ---
 
 ## 📡 API 文档
 
-### 会话管理
+### 会话与对话
 
 | 接口 | 方法 | 说明 |
 |------|------|------|
 | `/api/create_session` | POST | 创建新会话 |
 | `/api/clear_session` | POST | 清空会话 |
-
-### 聊天
-
-| 接口 | 方法 | 说明 |
-|------|------|------|
 | `/api/chat` | POST | 普通聊天 |
-| `/api/chat/stream` | POST | 流式聊天 (SSE) |
+| `/api/chat/stream` | POST | 流式聊天与工作流节点状态推送 (SSE) |
 
-### 信息查询
+### 能力、图谱与知识库
 
 | 接口 | 方法 | 说明 |
 |------|------|------|
-| `/api/tools` | GET | 工具列表 |
+| `/api/tools` | GET | 业务能力列表 |
 | `/api/mcp_services` | GET | MCP 服务列表 |
 | `/api/skills` | GET | 技能列表 |
-| `/api/model_info` | GET | 模型配置 |
-| `/api/workflow_graph` | GET | 获取真实流程画布的节点与执行边 |
+| `/api/model_info` | GET | 运行状态与配置摘要 |
+| `/api/workflow_graph` | GET | 获取实时流程画布的节点与执行边 |
 | `/api/knowledge` | GET | 知识库条目 |
-| `/api/knowledge/reindex` | POST | 重建索引 |
+| `/api/knowledge/reindex` | POST | 重建本地向量索引 |
 
-### 其他
+### 文件与报告
 
 | 接口 | 方法 | 说明 |
 |------|------|------|
-| `/api/upload_file` | POST | 文件上传 (≤50MB) |
+| `/api/upload_file` | POST | 文件上传（≤50MB） |
 | `/api/reports/<filename>` | GET | 下载已生成的 Markdown 审计报告 |
 | `/api/save_conversation` | POST | 保存对话 |
 
@@ -212,135 +235,47 @@ AMAP_API_KEY=your-amap-api-key-here
 
 ## 📂 项目结构
 
-```
-企业外勤核查agent/
-├── app.py                  # Flask 主入口
-├── config.py               # 配置加载
-├── requirements.txt        # Python 依赖
-├── .env.example            # 环境变量模板
-├── .gitignore              # Git 忽略文件
-├── agents/                 # Agent 核心模块
-│   ├── model.py            # LLM 初始化
-│   ├── chat.py             # 多会话管理器
-│   ├── router.py           # 上下文语义路由与安全降级
-│   ├── audit_qa.py         # 已有审查结果的解释与追问
-│   ├── context_response_service.py # 解释、文档问答和澄清事件服务
-│   ├── document_qa.py      # 非审查类文档总结、翻译与问答
-│   ├── llm_client.py       # 不依赖工具初始化的基础模型客户端
-│   ├── audit_workflow.py   # LangGraph 显式状态审计 DAG
-│   ├── audit_service.py    # 同步结果与 SSE 事件适配
-│   ├── workflow_view.py    # 流程画布的真实节点和执行边元数据
-│   ├── geo.py              # 地理缓存、REST/MCP 降级与限流
-│   ├── anomaly.py          # 三路异常检测与融合
-│   ├── report.py           # 确定性报告与反思复核
-│   ├── history.py          # 结构化历史模式统计
-│   ├── evidence.py         # 结论持久化证据门禁
-│   ├── tools.py            # 工具定义（12+ 工具）
-│   ├── prompt.py           # 系统提示词
-│   ├── rag.py              # RAG 知识库（ChromaDB）
-│   ├── skills.py           # 技能系统
-│   └── mcp_services.py     # MCP 服务注册
-├── skills/                 # 技能定义文件 (.md)
-│   ├── document-parser.md  # 文档解析技能
-│   ├── geo-verifier.md     # 地理校验技能
-│   ├── anomaly-detector.md # 异常检测技能
-│   └── ...
-├── data/                   # 知识库与记忆（示例）
-│   ├── knowledge.md        # 企业规则知识库
-│   ├── memory.example.md   # 对话记忆模板
-│   └── test_trip_report.docx # 测试文档
-├── static/                 # 前端静态资源
-│   ├── index.html
-│   ├── css/style.css
-│   └── js/app.js
-└── storage/                # 运行时数据（不提交）
-    ├── uploads/            # 上传文件
-    ├── outputs/            # 输出报告
-    └── chromadb/           # 向量数据库
+```text
+Enterprise-Field-Inspection-Agent/
+├── app.py                          # Flask 主入口与 SSE 接口
+├── config.py                       # 配置与核验阈值加载
+├── requirements.txt                # Python 依赖
+├── .env.example                    # 环境变量模板
+├── agents/                         # Agent 核心模块
+│   ├── router.py                   # 上下文语义路由与安全降级
+│   ├── audit_workflow.py           # LangGraph 显式状态审计 DAG 与反思闭环
+│   ├── audit_service.py            # 同步结果与 SSE 事件适配
+│   ├── workflow_view.py            # 前端流程画布真实节点与边元数据
+│   ├── geo.py                      # 地理 LRU 缓存、REST/MCP 降级与限流
+│   ├── anomaly.py                  # 三路异常检测与去重融合
+│   ├── report.py                   # 确定性报告生成与反思复核
+│   ├── history.py                  # 历史出行模式统计
+│   ├── evidence.py                 # 结论持久化证据门禁
+│   ├── output_safety.py            # 内部工具与路径脱敏过滤
+│   ├── document_parser.py          # 多格式解析与 RapidOCR 回退
+│   ├── trip_document_parser.py     # 行程结构化提取
+│   ├── tools.py                    # 12 个 LangChain 专用工具
+│   ├── skills.py                   # Skill 加载与热更新
+│   ├── rag.py                      # ChromaDB + 本地哈希向量检索
+│   └── mcp_services.py             # 高德 MCP 服务注册
+├── skills/                         # 7 个 Markdown 技能定义 (.md)
+├── tests/                          # 56 项自动化单元测试
+├── data/                           # 企业规则知识库与测试样本
+├── static/                         # 原生前端界面（实时流程画布 + 对话）
+└── storage/                        # 运行时上传、报告与向量库（不提交）
 ```
 
 ---
 
-## 🔧 扩展开发
+## 🚀 生产部署
 
-### 添加新工具
-
-在 `agents/tools.py` 中：
-
-```python
-from langchain.tools import tool
-
-@tool
-def my_tool(param: str) -> str:
-    """工具描述（这会被 Agent 看到）"""
-    # 工具实现逻辑
-    return "结果"
-
-# 添加到工具列表
-TOOLS.append(my_tool)
-```
-
-### 添加新技能
-
-在 `skills/` 目录下创建 `.md` 文件，定义触发词和功能说明。示例格式见 `skills/` 目录。
-
-### 添加 MCP 服务
-
-在 `agents/mcp_services.py` 的 `MCP_SERVICES` 列表中添加配置。
-
----
-
-## 🚀 部署
-
-### 开发环境
-```bash
-python app.py
-```
-
-### 生产环境 (Gunicorn)
 ```bash
 pip install gunicorn
 gunicorn --workers=4 --bind=0.0.0.0:5000 app:app
 ```
-
-### Docker 部署（可选）
-建议创建 Dockerfile 实现容器化部署。
-
----
-
-## ❓ 常见问题
-
-### 启动问题
-- **启动失败**: 确认已安装所有依赖 `pip install -r requirements.txt`
-- **模块缺失**: Python 版本低于 3.10 会导致部分模块不可用
-
-### API 问题
-- **模型调用失败**: 检查 `MODEL_ENV_FILE` 指向的 MiniMax 配置及其额度
-- **地理编码失败**: 检查 AMAP_API_KEY 是否正确配置
-
-### 功能问题
-- **文件上传失败**: 确认文件类型在白名单内，大小不超过 50MB
-- **知识库检索无结果**: 调用 `/api/knowledge/reindex` 重建索引
-- **MCP 服务不可用**: 降级到 REST API 模式，不影响核心功能
 
 ---
 
 ## 📜 License
 
 MIT
-
----
-
-## 🤝 贡献
-
-欢迎提交 Issue 和 Pull Request！
-
----
-
-## 🙏 致谢
-
-- [MiniMax 开放平台](https://platform.minimaxi.com/) - 大模型服务
-- [高德开放平台](https://lbs.amap.com/) - 地图服务
-- [LangChain](https://www.langchain.com/) - Agent 框架
-- [ChromaDB](https://www.trychroma.com/) - 向量数据库
-

@@ -99,6 +99,10 @@ def route_mileage_data(
             rest_result["attempts"] = attempts
             return rest_result
 
+    if not (origin_location and destination_location):
+        # 缺少有效坐标时 MCP 必然返回参数缺失，直接按不可用处理。
+        return _unavailable_route(origin, destination, attempts)
+
     attempts.append("amap_mcp")
     mcp_result = _route_via_mcp(origin, destination, origin_location, destination_location)
     if mcp_result:
